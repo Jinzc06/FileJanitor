@@ -1,0 +1,27 @@
+[package]
+name = "filejanitor"
+version = "0.1.0"
+description = "Local-first file organization and hybrid versioning for campus life"
+authors = ["FileJanitor Team"]
+edition = "2021"
+
+[lib]
+name = "filejanitor_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri-plugin-dialog = "2.7.2"
+chrono = { version = "0.4.45", features = ["serde"] }
+uuid = { version = "1.24.0", features = ["v4", "serde"] }
+sha2 = "0.11.0"
+hex = "0.4.3"
+walkdir = "2.5.0"
+thiserror = "2.0.19"
+

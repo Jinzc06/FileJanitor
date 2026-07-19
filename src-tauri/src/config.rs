@@ -1,0 +1,148 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("{0}")]
+    Message(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+impl Serialize for AppError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+pub type AppResult<T> = Result<T, AppError>;
+
+pub fn data_dir() -> AppResult<PathBuf> {
+    let home = dirs_home()?;
+    let dir = home.join(".filejanitor");
+    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir.join("snapshots"))?;
+    Ok(dir)
+}
+
+fn dirs_home() -> AppResult<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| AppError::Message("HOME not set".into()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppConfig {
+    pub workspaces: Vec<Workspace>,
+    pub auto_snapshot_before_organize: bool,
+    pub ai_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UndoLog {
+    pub entries: Vec<UndoEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoEntry {
+    pub id: String,
+    pub kind: String,
+    pub created_at: String,
+    pub moves: Vec<MoveRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveRecord {
+    pub from: String,
+    pub to: String,
+}
+
+pub fn config_path() -> AppResult<PathBuf> {
+    Ok(data_dir()?.join("config.json"))
+}
+
+pub fn undo_path() -> AppResult<PathBuf> {
+    Ok(data_dir()?.join("undo.json"))
+}
+
+pub fn load_config() -> AppResult<AppConfig> {
+    let path = config_path()?;
+    if !path.exists() {
+        let cfg = AppConfig {
+            auto_snapshot_before_organize: true,
+            ai_enabled: false,
+            ..Default::default()
+        };
+        save_config(&cfg)?;
+        return Ok(cfg);
+    }
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+pub fn save_config(cfg: &AppConfig) -> AppResult<()> {
+    let path = config_path()?;
+    let raw = serde_json::to_string_pretty(cfg)?;
+    fs::write(path, raw)?;
+    Ok(())
+}
+
+pub fn load_undo() -> AppResult<UndoLog> {
+    let path = undo_path()?;
+    if !path.exists() {
+        return Ok(UndoLog::default());
+    }
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+pub fn save_undo(log: &UndoLog) -> AppResult<()> {
+    let path = undo_path()?;
+    let raw = serde_json::to_string_pretty(log)?;
+    fs::write(path, raw)?;
+    Ok(())
+}
+
+pub fn is_forbidden_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s == "/" || s == "/System" || s.starts_with("/System/") {
+        return true;
+    }
+    if let Ok(home) = dirs_home() {
+        if path == home {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn ensure_inside_workspace(path: &Path, workspaces: &[Workspace]) -> AppResult<()> {
+    let canonical = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf());
+    for ws in workspaces {
+        let root = PathBuf::from(&ws.path);
+        let root = root.canonicalize().unwrap_or(root);
+        if canonical.starts_with(&root) {
+            return Ok(());
+        }
+    }
+    Err(AppError::Message(
+        "Path is outside registered workspaces".into(),
+    ))
+}
