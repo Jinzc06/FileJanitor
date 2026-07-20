@@ -1,3 +1,4 @@
+mod ai;
 mod config;
 mod git_bridge;
 mod indexer;
@@ -13,6 +14,8 @@ use rules::{default_course_rules, OrganizePlan, OrganizeRule};
 use serde::Serialize;
 use std::path::PathBuf;
 use uuid::Uuid;
+
+use ai::AiProviderConfig;
 
 #[derive(Serialize)]
 struct AppInfo {
@@ -199,7 +202,16 @@ fn restore_snapshot(id: String) -> AppResult<usize> {
 
 #[tauri::command]
 fn git_status(path: String) -> AppResult<git_bridge::GitStatus> {
-    git_bridge::git_status(PathBuf::from(path).as_path())
+    let cfg = load_config()?;
+    let mut status = git_bridge::git_status(PathBuf::from(&path).as_path())?;
+    if cfg.ai_enabled {
+        let provider = ai::create_provider(&cfg.ai_provider);
+        if !status.changed_files.is_empty() {
+            status.suggested_message =
+                provider.suggest_commit_message(&status.branch, &status.changed_files);
+        }
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -212,6 +224,86 @@ fn set_ai_enabled(enabled: bool) -> AppResult<()> {
     let mut cfg = load_config()?;
     cfg.ai_enabled = enabled;
     save_config(&cfg)
+}
+
+#[tauri::command]
+fn get_ai_config() -> AppResult<AiProviderConfig> {
+    Ok(load_config()?.ai_provider)
+}
+
+#[tauri::command]
+fn set_ai_config(config: AiProviderConfig) -> AppResult<()> {
+    let mut cfg = load_config()?;
+    cfg.ai_provider = config;
+    save_config(&cfg)
+}
+
+#[tauri::command]
+fn set_auto_snapshot(enabled: bool) -> AppResult<()> {
+    let mut cfg = load_config()?;
+    cfg.auto_snapshot_before_organize = enabled;
+    save_config(&cfg)
+}
+
+#[tauri::command]
+fn get_auto_snapshot() -> AppResult<bool> {
+    Ok(load_config()?.auto_snapshot_before_organize)
+}
+
+#[tauri::command]
+fn git_ai_message(path: String) -> AppResult<String> {
+    let cfg = load_config()?;
+    let provider = ai::create_provider(&cfg.ai_provider);
+    let status = git_bridge::git_status(PathBuf::from(&path).as_path())?;
+    Ok(provider.suggest_commit_message(&status.branch, &status.changed_files))
+}
+
+#[tauri::command]
+fn git_diff(path: String, file: Option<String>) -> AppResult<String> {
+    git_bridge::git_diff(PathBuf::from(&path).as_path(), file.as_deref())
+}
+
+#[tauri::command]
+fn find_large_files(
+    workspace_id: String,
+    top_n: Option<usize>,
+) -> AppResult<Vec<indexer::LargeFileEntry>> {
+    let cfg = load_config()?;
+    let ws = cfg
+        .workspaces
+        .iter()
+        .find(|w| w.id == workspace_id)
+        .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+    indexer::find_large_files(ws, top_n.unwrap_or(20))
+}
+
+#[tauri::command]
+fn move_duplicates_to_review(
+    workspace_id: String,
+    duplicate_group: Vec<String>,
+) -> AppResult<String> {
+    let cfg = load_config()?;
+    let ws = cfg
+        .workspaces
+        .iter()
+        .find(|w| w.id == workspace_id)
+        .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+    let moved = indexer::move_to_review(&ws.path, &duplicate_group)?;
+    Ok(format!("Moved {} files to _DuplicatesReview", moved))
+}
+
+#[tauri::command]
+fn ai_classify_file(name: String, extension: String, size: u64) -> AppResult<Option<String>> {
+    let cfg = load_config()?;
+    let provider = ai::create_provider(&cfg.ai_provider);
+    Ok(provider.classify_file(&name, &extension, size))
+}
+
+#[tauri::command]
+fn ai_provider_name() -> AppResult<String> {
+    let cfg = load_config()?;
+    let provider = ai::create_provider(&cfg.ai_provider);
+    Ok(provider.name().to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -235,7 +327,17 @@ pub fn run() {
             restore_snapshot,
             git_status,
             git_commit,
+            git_diff,
+            git_ai_message,
             set_ai_enabled,
+            get_ai_config,
+            set_ai_config,
+            set_auto_snapshot,
+            get_auto_snapshot,
+            find_large_files,
+            move_duplicates_to_review,
+            ai_classify_file,
+            ai_provider_name,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -249,3 +249,126 @@ th {
   color: var(--muted);
   padding: 4px 2px;
 }
+
+/* ── File chips (Git changed files) ───────────────────────── */
+
+.file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+button.chip {
+  all: unset;
+  cursor: pointer;
+  font-size: 0.85rem;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+button.chip:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* ── Duplicate groups ──────────────────────────────────────── */
+
+.dupe-group {
+  margin-bottom: 10px;
+}
+
+button.small {
+  font-size: 0.85rem;
+  padding: 4px 10px;
+  margin-top: 4px;
+}
+
+/* ── Diff viewer ───────────────────────────────────────────── */
+
+.diff-view {
+  max-height: 300px;
+  font-size: 0.82rem;
+  line-height: 1.35;
+}
+
+/* ── Large files ───────────────────────────────────────────── */
+
+.large-files {
+  margin-top: 16px;
+}
+
+em.warn {
+  color: var(--danger);
+  font-style: normal;
+  font-weight: 500;
+}
+
+em.muted {
+  color: var(--muted);
+  font-style: normal;
+}
+
+/* ── Settings ──────────────────────────────────────────────── */
+
+.panel h2 {
+  margin: 0 0 16px;
+}
+
+.setting-group {
+  margin-bottom: 24px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.setting-group:last-child {
+  border-bottom: none;
+}
+
+.setting-group h3 {
+  margin: 0 0 10px;
+  font-size: 1.05rem;
+  color: var(--accent);
+}
+
+.setting-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+  padding: 8px 0;
+}
+
+.setting-row span {
+  flex: 1;
+}
+
+.llm-config {
+  margin-top: 12px;
+  padding: 12px;
+  background: color-mix(in srgb, var(--panel) 50%, white);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.llm-config .block {
+  margin: 0;
+}
+
+.llm-config input {
+  width: 100%;
+}
+
+select {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: white;
+  color: var(--ink);
+  font: inherit;
+}

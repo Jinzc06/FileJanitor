@@ -28,4 +28,31 @@
 
 ### Task 4: Verify & commit v0.1
 - [x] `cargo check` / frontend build
-- [ ] Initial git commit
+- [x] Initial git commit (aa88e72)
+
+---
+
+## v0.2 Enhancements
+
+### Task 5: AI module
+- [x] `ai.rs` with `AiProvider` trait + `HeuristicProvider` + `LlmProvider`
+- [x] LLM provider supports OpenAI-compatible API
+- [x] AI-enhanced commit message (suggest_commit_message)
+- [x] AI file classification (classify_file)
+- [x] Settings UI for AI config (provider selection, LLM params)
+
+### Task 6: Core fixes & new features
+- [x] Recursive organize (WalkDir-based, max_depth=3)
+- [x] Large file analysis (TOP-N with suggestions)
+- [x] Git diff view in Git panel
+- [x] Duplicate "move to review folder" action
+
+### Task 7: Frontend refactor
+- [x] Split App.tsx → 8 components (Header, TabNav, WorkspacePanel, FilePanel, OrganizePanel, VersionsPanel, GitPanel, SettingsPanel, StatusBar)
+- [x] Shared types in `src/types.ts`
+
+### Task 8: Backend tests
+- [x] `rules.rs` tests: preview, apply, undo, recursive depth, already-sorted
+- [x] `snapshot.rs` tests: create, list, restore, empty paths
+- [x] `config.rs` tests: forbidden paths
+- [x] 12 tests passing

@@ -152,3 +152,57 @@ pub fn snapshot_workspace_files(root: &Path, label: &str) -> AppResult<SnapshotM
     }
     create_snapshot(&paths, label)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_create_and_list_snapshot() {
+        // Create temp files
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        fs::write(&f1, b"hello").ok();
+        fs::write(&f2, b"world").ok();
+
+        let paths = vec![f1.to_string_lossy().to_string(), f2.to_string_lossy().to_string()];
+        let meta = create_snapshot(&paths, "test-snap").expect("create snapshot");
+
+        assert_eq!(meta.label, "test-snap");
+        assert_eq!(meta.files.len(), 2);
+
+        // List and find it
+        let list = list_snapshots().expect("list snapshots");
+        let found = list.iter().find(|s| s.id == meta.id);
+        assert!(found.is_some(), "created snapshot should appear in list");
+    }
+
+    #[test]
+    fn test_create_snapshot_empty_paths() {
+        let result = create_snapshot(&[], "empty");
+        assert!(result.is_err(), "empty paths should error");
+    }
+
+    #[test]
+    fn test_restore_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("restore_test.txt");
+        fs::write(&f1, b"original content").ok();
+
+        let paths = vec![f1.to_string_lossy().to_string()];
+        let meta = create_snapshot(&paths, "restore-snap").expect("create");
+
+        // Modify the file
+        fs::write(&f1, b"modified content").ok();
+
+        // Restore
+        let count = restore_snapshot(&meta.id).expect("restore");
+        assert!(count > 0, "should restore at least one file");
+
+        // Verify content
+        let restored = fs::read_to_string(&f1).expect("read restored");
+        assert_eq!(restored, "original content", "content should match original");
+    }
+}

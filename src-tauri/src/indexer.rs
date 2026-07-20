@@ -18,6 +18,16 @@ pub struct FileEntry {
     pub in_git: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LargeFileEntry {
+    pub path: String,
+    pub relative_path: String,
+    pub name: String,
+    pub size: u64,
+    pub size_mb: f64,
+    pub suggestion: String,
+}
+
 pub fn list_files(workspace: &Workspace, query: Option<&str>, max: usize) -> AppResult<Vec<FileEntry>> {
     let root = PathBuf::from(&workspace.path);
     if !root.exists() {
@@ -143,4 +153,110 @@ pub fn find_git_root(path: &Path) -> Option<PathBuf> {
             return None;
         }
     }
+}
+
+pub fn find_large_files(workspace: &Workspace, top_n: usize) -> AppResult<Vec<LargeFileEntry>> {
+    let root = PathBuf::from(&workspace.path);
+    if !root.exists() {
+        return Err(AppError::Message(format!(
+            "Workspace path missing: {}",
+            workspace.path
+        )));
+    }
+
+    let mut entries: Vec<LargeFileEntry> = WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !(e.file_type().is_dir()
+                && matches!(
+                    name.as_ref(),
+                    ".git" | "node_modules" | "target" | ".filejanitor" | ".venv" | "__pycache__"
+                ))
+        })
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| {
+            let path = e.path();
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .to_string();
+            let name = e.file_name().to_string_lossy().to_string();
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            let size_mb = size as f64 / (1024.0 * 1024.0);
+            let suggestion = if size > 500 * 1024 * 1024 {
+                "归档或压缩（>500MB）"
+            } else if size > 100 * 1024 * 1024 {
+                "考虑归档（>100MB）"
+            } else if size > 50 * 1024 * 1024 {
+                "可关注（>50MB）"
+            } else {
+                ""
+            };
+            LargeFileEntry {
+                path: path.to_string_lossy().to_string(),
+                relative_path: rel,
+                name,
+                size,
+                size_mb,
+                suggestion: suggestion.to_string(),
+            }
+        })
+        .collect();
+
+    entries.sort_by(|a, b| b.size.cmp(&a.size));
+    entries.truncate(top_n);
+    Ok(entries)
+}
+
+/// Move all but the first file in a duplicate group to `_DuplicatesReview/` inside the workspace.
+pub fn move_to_review(workspace_path: &str, group: &[String]) -> AppResult<usize> {
+    let root = PathBuf::from(workspace_path);
+    if !root.is_dir() {
+        return Err(AppError::Message("Workspace path is not a directory".into()));
+    }
+    if group.len() < 2 {
+        return Err(AppError::Message("Group has fewer than 2 files — nothing to move".into()));
+    }
+
+    let review_dir = root.join("_DuplicatesReview");
+    fs::create_dir_all(&review_dir)?;
+
+    let mut moved = 0usize;
+    // Keep the first file, move the rest
+    for path_str in &group[1..] {
+        let src = PathBuf::from(path_str);
+        if !src.exists() {
+            continue;
+        }
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("dup_{}", moved));
+        let dest = review_dir.join(&name);
+        // If dest already exists, add a suffix
+        let dest = if dest.exists() {
+            let stem = src
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let ext = src
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                .unwrap_or_default();
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            review_dir.join(format!("{}_{}{}", stem, ts, ext))
+        } else {
+            dest
+        };
+        fs::rename(&src, &dest)?;
+        moved += 1;
+    }
+    Ok(moved)
 }

@@ -106,3 +106,28 @@ pub fn git_commit(path: &Path, message: &str) -> AppResult<String> {
         .to_string();
     Ok(hash)
 }
+
+pub fn git_diff(path: &Path, file: Option<&str>) -> AppResult<String> {
+    let root = crate::indexer::find_git_root(path).ok_or_else(|| {
+        AppError::Message("Not inside a Git repository".into())
+    })?;
+    let mut args = vec!["diff", "--stat"];
+    if let Some(f) = file {
+        args.push(f);
+    }
+    let stat = run_git(&root, &args)?;
+
+    // Get the actual diff for the first 500 lines
+    let mut diff_args = vec!["diff", "--unified=3"];
+    if let Some(f) = file {
+        diff_args.push(f);
+    }
+    let diff = run_git(&root, &diff_args)?;
+    let truncated: String = diff
+        .lines()
+        .take(500)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(format!("=== Files changed ===\n{}\n\n=== Diff ===\n{}", stat, truncated))
+}

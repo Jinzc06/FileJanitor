@@ -43,6 +43,8 @@ pub struct AppConfig {
     pub workspaces: Vec<Workspace>,
     pub auto_snapshot_before_organize: bool,
     pub ai_enabled: bool,
+    #[serde(default)]
+    pub ai_provider: crate::ai::AiProviderConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,4 +147,30 @@ pub fn ensure_inside_workspace(path: &Path, workspaces: &[Workspace]) -> AppResu
     Err(AppError::Message(
         "Path is outside registered workspaces".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_is_forbidden_root() {
+        assert!(is_forbidden_path(Path::new("/")));
+        assert!(is_forbidden_path(Path::new("/System")));
+        assert!(is_forbidden_path(Path::new("/System/Library")));
+    }
+
+    #[test]
+    fn test_is_forbidden_home() {
+        let home = std::env::var_os("HOME").expect("HOME should be set");
+        assert!(is_forbidden_path(Path::new(&home)));
+    }
+
+    #[test]
+    fn test_normal_path_not_forbidden() {
+        assert!(!is_forbidden_path(Path::new("/Users")));
+        assert!(!is_forbidden_path(Path::new("/tmp")));
+        assert!(!is_forbidden_path(Path::new("/opt")));
+    }
 }
