@@ -24,9 +24,15 @@ impl Serialize for AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
+/// Resolve the FileJanitor data directory.
+///
+/// `FILEJANITOR_DATA_DIR` overrides the default `~/.filejanitor` (used by tests
+/// to isolate from real user data).
 pub fn data_dir() -> AppResult<PathBuf> {
-    let home = dirs_home()?;
-    let dir = home.join(".filejanitor");
+    let dir = match std::env::var_os("FILEJANITOR_DATA_DIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => dirs_home()?.join(".filejanitor"),
+    };
     fs::create_dir_all(&dir)?;
     fs::create_dir_all(dir.join("snapshots"))?;
     Ok(dir)
@@ -97,11 +103,17 @@ pub fn load_config() -> AppResult<AppConfig> {
     Ok(serde_json::from_str(&raw)?)
 }
 
+/// Atomically persist a file: write to a sibling temp file, then rename over.
+fn atomic_write(path: &Path, raw: &str) -> AppResult<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, raw)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 pub fn save_config(cfg: &AppConfig) -> AppResult<()> {
     let path = config_path()?;
-    let raw = serde_json::to_string_pretty(cfg)?;
-    fs::write(path, raw)?;
-    Ok(())
+    atomic_write(&path, &serde_json::to_string_pretty(cfg)?)
 }
 
 pub fn load_undo() -> AppResult<UndoLog> {
@@ -115,9 +127,7 @@ pub fn load_undo() -> AppResult<UndoLog> {
 
 pub fn save_undo(log: &UndoLog) -> AppResult<()> {
     let path = undo_path()?;
-    let raw = serde_json::to_string_pretty(log)?;
-    fs::write(path, raw)?;
-    Ok(())
+    atomic_write(&path, &serde_json::to_string_pretty(log)?)
 }
 
 pub fn is_forbidden_path(path: &Path) -> bool {

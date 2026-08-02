@@ -2,22 +2,17 @@ use serde::{Deserialize, Serialize};
 
 // ── AI Provider config ──────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum AiProviderConfig {
-    Off,
+    #[default]
     Heuristic,
+    Off,
     Llm {
         endpoint: String,
         api_key: String,
         model: String,
     },
-}
-
-impl Default for AiProviderConfig {
-    fn default() -> Self {
-        AiProviderConfig::Heuristic
-    }
 }
 
 // ── AI Provider trait ───────────────────────────────────────────

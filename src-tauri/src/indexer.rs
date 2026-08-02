@@ -38,6 +38,7 @@ pub fn list_files(workspace: &Workspace, query: Option<&str>, max: usize) -> App
     }
 
     let q = query.map(|s| s.to_lowercase()).unwrap_or_default();
+    let git_roots = collect_git_roots(&root);
     let mut out = Vec::new();
 
     for entry in WalkDir::new(&root)
@@ -98,12 +99,26 @@ pub fn list_files(workspace: &Workspace, query: Option<&str>, max: usize) -> App
             modified_ms,
             is_dir: meta.is_dir(),
             content_hash: None,
-            in_git: find_git_root(path).is_some(),
+            in_git: git_roots.iter().any(|r| path.starts_with(r)),
         });
     }
 
     out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(out)
+}
+
+/// Find all Git repository roots under `root` (including `root` itself) in a
+/// single walk. Skips descending into repos so nested repos are not double-walked.
+fn collect_git_roots(root: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut walk = WalkDir::new(root).follow_links(false).into_iter();
+    while let Some(Ok(entry)) = walk.next() {
+        if entry.file_type().is_dir() && entry.path().join(".git").exists() {
+            roots.push(entry.path().to_path_buf());
+            walk.skip_current_dir();
+        }
+    }
+    roots
 }
 
 pub fn find_duplicates(files: &[FileEntry]) -> Vec<Vec<String>> {
@@ -207,7 +222,7 @@ pub fn find_large_files(workspace: &Workspace, top_n: usize) -> AppResult<Vec<La
         })
         .collect();
 
-    entries.sort_by(|a, b| b.size.cmp(&a.size));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.size));
     entries.truncate(top_n);
     Ok(entries)
 }
@@ -218,12 +233,28 @@ pub fn move_to_review(workspace_path: &str, group: &[String]) -> AppResult<usize
     if !root.is_dir() {
         return Err(AppError::Message("Workspace path is not a directory".into()));
     }
+    // Resolve symlinks so the containment check below is reliable.
+    let root = root.canonicalize().unwrap_or(root);
     if group.len() < 2 {
         return Err(AppError::Message("Group has fewer than 2 files — nothing to move".into()));
     }
 
     let review_dir = root.join("_DuplicatesReview");
     fs::create_dir_all(&review_dir)?;
+
+    // Path protection: refuse to touch anything outside the workspace.
+    for path_str in group {
+        let p = PathBuf::from(path_str);
+        let canonical = p
+            .canonicalize()
+            .unwrap_or_else(|_| p.clone());
+        if !canonical.starts_with(&root) {
+            return Err(AppError::Message(format!(
+                "Refusing to move path outside workspace: {}",
+                path_str
+            )));
+        }
+    }
 
     let mut moved = 0usize;
     // Keep the first file, move the rest

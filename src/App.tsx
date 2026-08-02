@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { confirm, open } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 
 import type {
@@ -119,6 +119,12 @@ function App() {
   }
 
   async function removeWorkspace(id: string) {
+    const name = workspaces.find((w) => w.id === id)?.name ?? id;
+    const ok = await confirm(
+      `确定移除工作区「${name}」？\n\n只是从 FileJanitor 移除，不会删除本机文件。`,
+      { title: "移除工作区", kind: "warning" },
+    );
+    if (!ok) return;
     try {
       await invoke("remove_workspace", { id });
       setStatus("Workspace removed");
@@ -147,6 +153,11 @@ function App() {
 
   async function applyOrganize() {
     if (!activeId || !plan) return;
+    const ok = await confirm(
+      `确认执行 ${plan.items.length} 项整理移动？\n\n整理前自动快照已开启时，会先保存快照以便恢复。`,
+      { title: "执行整理", kind: "warning" },
+    );
+    if (!ok) return;
     try {
       await invoke("apply_organize", { workspaceId: activeId, plan });
       setStatus("Organize applied (undo available)");
@@ -198,6 +209,11 @@ function App() {
 
   async function moveToReview(group: string[]) {
     if (!activeId) return;
+    const ok = await confirm(
+      `把组内 ${group.length} 个重复文件中的 ${group.length - 1} 个移动到 _DuplicatesReview/ 文件夹？\n\n只移动文件，不会删除。`,
+      { title: "移到复核区", kind: "warning" },
+    );
+    if (!ok) return;
     try {
       const msg = await invoke<string>("move_duplicates_to_review", {
         workspaceId: activeId,
@@ -246,10 +262,34 @@ function App() {
   }
 
   async function restoreSnap(id: string) {
+    const snap = snapshots.find((s) => s.id === id);
+    const label = snap?.label ?? id;
+    const ok = await confirm(
+      `回滚快照「${label}」？\n\n将用快照内容覆盖 ${snap?.files.length ?? 0} 个文件的当前内容（原文件会备份为 .bak-before-restore）。`,
+      { title: "回滚快照", kind: "warning" },
+    );
+    if (!ok) return;
     try {
       const n = await invoke<number>("restore_snapshot", { id });
       setStatus(`Restored ${n} files`);
       await refreshFiles();
+    } catch (e) {
+      setStatus(String(e));
+    }
+  }
+
+  async function deleteSnap(id: string) {
+    const snap = snapshots.find((s) => s.id === id);
+    const label = snap?.label ?? id;
+    const ok = await confirm(
+      `删除快照「${label}」？\n\n已保存的版本文件将一并删除，无法恢复。`,
+      { title: "删除快照", kind: "warning" },
+    );
+    if (!ok) return;
+    try {
+      await invoke("delete_snapshot", { id });
+      setStatus("Snapshot deleted");
+      await refreshSnapshots();
     } catch (e) {
       setStatus(String(e));
     }
@@ -301,6 +341,30 @@ function App() {
   }
 
   // ── AI ──────────────────────────────────────────────────────
+
+  async function classifySelected() {
+    const file = files.find(
+      (f) => !f.is_dir && selectedFiles.has(f.path),
+    );
+    if (!file) {
+      setStatus("先勾选一个文件，再点 AI 分类");
+      return;
+    }
+    try {
+      const cat = await invoke<string | null>("ai_classify_file", {
+        name: file.name,
+        extension: file.extension,
+        size: file.size,
+      });
+      setStatus(
+        cat
+          ? `AI 分类建议：${file.relative_path} → ${cat}`
+          : `AI 未识别：${file.relative_path}`,
+      );
+    } catch (e) {
+      setStatus(String(e));
+    }
+  }
 
   async function toggleAi(next: boolean) {
     try {
@@ -358,6 +422,7 @@ function App() {
             onRefresh={refreshFiles}
             onToggleSelect={toggleSelect}
             onSnapshotSelected={makeSnapshot}
+            onClassifySelected={classifySelected}
             onScanDuplicates={scanDuplicates}
             onScanLargeFiles={scanLargeFiles}
             onMoveToReview={moveToReview}
@@ -380,6 +445,7 @@ function App() {
             onRefresh={refreshSnapshots}
             onCreateFromSelected={makeSnapshot}
             onRestore={restoreSnap}
+            onDelete={deleteSnap}
           />
         )}
 

@@ -27,16 +27,38 @@ fn snapshots_index() -> AppResult<PathBuf> {
     Ok(data_dir()?.join("snapshots_index.json"))
 }
 
+/// Serializes all read-modify-write cycles on the snapshot index so parallel
+/// callers (e.g. tests, rapid UI actions) can never corrupt the file.
+static INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn load_index() -> AppResult<Vec<SnapshotMeta>> {
     let path = snapshots_index()?;
     if !path.exists() {
         return Ok(Vec::new());
     }
-    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+    let raw = fs::read_to_string(&path)?;
+    match serde_json::from_str(&raw) {
+        Ok(items) => Ok(items),
+        Err(e) => {
+            // Corrupt index (e.g. crash mid-write, legacy parallel write).
+            // Back it up for manual recovery, then start fresh.
+            let backup = path.with_extension("json.corrupt");
+            let _ = fs::copy(&path, &backup);
+            let _ = fs::write(&path, "[]");
+            eprintln!(
+                "[filejanitor] snapshot index was corrupted ({e}); backed up to {}",
+                backup.display()
+            );
+            Ok(Vec::new())
+        }
+    }
 }
 
 fn save_index(items: &[SnapshotMeta]) -> AppResult<()> {
-    fs::write(snapshots_index()?, serde_json::to_string_pretty(items)?)?;
+    let path = snapshots_index()?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(items)?)?;
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -101,9 +123,12 @@ pub fn create_snapshot(paths: &[String], label: &str) -> AppResult<SnapshotMeta>
         files,
     };
 
-    let mut index = load_index()?;
-    index.push(meta.clone());
-    save_index(&index)?;
+    {
+        let _guard = INDEX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut index = load_index()?;
+        index.push(meta.clone());
+        save_index(&index)?;
+    }
     Ok(meta)
 }
 
@@ -140,6 +165,22 @@ pub fn restore_snapshot(id: &str) -> AppResult<usize> {
     Ok(restored)
 }
 
+pub fn delete_snapshot(id: &str) -> AppResult<()> {
+    let _guard = INDEX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut index = load_index()?;
+    let before = index.len();
+    index.retain(|s| s.id != id);
+    if index.len() == before {
+        return Err(AppError::Message("Snapshot not found".into()));
+    }
+    save_index(&index)?;
+    let snap_dir = data_dir()?.join("snapshots").join(id);
+    if snap_dir.is_dir() {
+        fs::remove_dir_all(&snap_dir)?;
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn snapshot_workspace_files(root: &Path, label: &str) -> AppResult<SnapshotMeta> {
     let mut paths = Vec::new();
@@ -157,9 +198,35 @@ pub fn snapshot_workspace_files(root: &Path, label: &str) -> AppResult<SnapshotM
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Serializes snapshot tests: they share a process-wide data dir env var,
+    /// so they must not run concurrently with each other.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Leaked temp dir used as the isolated FILEJANITOR_DATA_DIR for this
+    /// test binary. Tests never touch the real `~/.filejanitor`.
+    fn isolated_data_dir() -> &'static PathBuf {
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().to_path_buf();
+            Box::leak(Box::new(tmp));
+            path
+        })
+    }
+
+    fn setup() -> MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("FILEJANITOR_DATA_DIR", isolated_data_dir());
+        guard
+    }
+
+    use std::sync::MutexGuard;
 
     #[test]
     fn test_create_and_list_snapshot() {
+        let _g = setup();
         // Create temp files
         let dir = tempfile::tempdir().expect("tempdir");
         let f1 = dir.path().join("a.txt");
@@ -181,12 +248,14 @@ mod tests {
 
     #[test]
     fn test_create_snapshot_empty_paths() {
+        let _g = setup();
         let result = create_snapshot(&[], "empty");
         assert!(result.is_err(), "empty paths should error");
     }
 
     #[test]
     fn test_restore_snapshot() {
+        let _g = setup();
         let dir = tempfile::tempdir().expect("tempdir");
         let f1 = dir.path().join("restore_test.txt");
         fs::write(&f1, b"original content").ok();
@@ -204,5 +273,58 @@ mod tests {
         // Verify content
         let restored = fs::read_to_string(&f1).expect("read restored");
         assert_eq!(restored, "original content", "content should match original");
+    }
+
+    #[test]
+    fn test_delete_snapshot() {
+        let _g = setup();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("to_delete.txt");
+        fs::write(&f1, b"data").ok();
+
+        let meta =
+            create_snapshot(&[f1.to_string_lossy().to_string()], "to-delete").expect("create");
+        delete_snapshot(&meta.id).expect("delete");
+
+        let list = list_snapshots().expect("list");
+        assert!(
+            list.iter().all(|s| s.id != meta.id),
+            "deleted snapshot should be gone"
+        );
+        let snap_dir = data_dir()
+            .expect("data dir")
+            .join("snapshots")
+            .join(&meta.id);
+        assert!(!snap_dir.exists(), "snapshot folder should be removed");
+
+        // Deleting again errors
+        assert!(
+            delete_snapshot(&meta.id).is_err(),
+            "double delete should error"
+        );
+    }
+
+    #[test]
+    fn test_corrupt_index_recovers() {
+        let _g = setup();
+        let index_path = snapshots_index().expect("index path");
+        fs::write(&index_path, "{ this is not valid json ]").ok();
+
+        let list = list_snapshots().expect("corrupt index should recover");
+        assert!(list.is_empty(), "recovered index should be empty");
+
+        let backup = index_path.with_extension("json.corrupt");
+        assert!(
+            backup.exists(),
+            "corrupt file should be backed up before reset"
+        );
+
+        // And the app keeps working afterwards
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("after_corrupt.txt");
+        fs::write(&f1, b"x").ok();
+        let meta =
+            create_snapshot(&[f1.to_string_lossy().to_string()], "after-corrupt").expect("create");
+        assert_eq!(meta.files.len(), 1);
     }
 }

@@ -86,30 +86,38 @@ fn remove_workspace(id: String) -> AppResult<()> {
 }
 
 #[tauri::command]
-fn list_files(
+async fn list_files(
     workspace_id: String,
     query: Option<String>,
     max: Option<usize>,
 ) -> AppResult<Vec<indexer::FileEntry>> {
-    let cfg = load_config()?;
-    let ws = cfg
-        .workspaces
-        .iter()
-        .find(|w| w.id == workspace_id)
-        .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
-    indexer::list_files(ws, query.as_deref(), max.unwrap_or(2000))
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        indexer::list_files(ws, query.as_deref(), max.unwrap_or(2000))
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("list_files task failed: {e}")))?
 }
 
 #[tauri::command]
-fn find_duplicates(workspace_id: String) -> AppResult<Vec<Vec<String>>> {
-    let cfg = load_config()?;
-    let ws = cfg
-        .workspaces
-        .iter()
-        .find(|w| w.id == workspace_id)
-        .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
-    let files = indexer::list_files(ws, None, 5000)?;
-    Ok(indexer::find_duplicates(&files))
+async fn find_duplicates(workspace_id: String) -> AppResult<Vec<Vec<String>>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        let files = indexer::list_files(ws, None, 5000)?;
+        Ok(indexer::find_duplicates(&files))
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("find_duplicates task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -118,55 +126,62 @@ fn get_default_rules() -> Vec<OrganizeRule> {
 }
 
 #[tauri::command]
-fn preview_organize(
+async fn preview_organize(
     workspace_id: String,
     rules: Option<Vec<OrganizeRule>>,
 ) -> AppResult<OrganizePlan> {
-    let cfg = load_config()?;
-    let ws = cfg
-        .workspaces
-        .iter()
-        .find(|w| w.id == workspace_id)
-        .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
-    let rules = rules.unwrap_or_else(default_course_rules);
-    rules::preview_organize(PathBuf::from(&ws.path).as_path(), &rules)
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        let rules = rules.unwrap_or_else(default_course_rules);
+        rules::preview_organize(PathBuf::from(&ws.path).as_path(), &rules)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("preview_organize task failed: {e}")))?
 }
 
 #[tauri::command]
-fn apply_organize(workspace_id: String, plan: OrganizePlan) -> AppResult<UndoEntry> {
-    let cfg = load_config()?;
-    let ws = cfg
-        .workspaces
-        .iter()
-        .find(|w| w.id == workspace_id)
-        .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+async fn apply_organize(workspace_id: String, plan: OrganizePlan) -> AppResult<UndoEntry> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let _ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
 
-    for item in &plan.items {
-        ensure_inside_workspace(PathBuf::from(&item.from).as_path(), &cfg.workspaces)?;
-        ensure_inside_workspace(PathBuf::from(&item.to).as_path(), &cfg.workspaces)?;
-    }
+        for item in &plan.items {
+            ensure_inside_workspace(PathBuf::from(&item.from).as_path(), &cfg.workspaces)?;
+            ensure_inside_workspace(PathBuf::from(&item.to).as_path(), &cfg.workspaces)?;
+        }
 
-    if cfg.auto_snapshot_before_organize {
-        let paths: Vec<String> = plan.items.iter().map(|i| i.from.clone()).collect();
-        let _ = snapshot::create_snapshot(&paths, "before-organize");
-    }
+        if cfg.auto_snapshot_before_organize {
+            let paths: Vec<String> = plan.items.iter().map(|i| i.from.clone()).collect();
+            let _ = snapshot::create_snapshot(&paths, "before-organize");
+        }
 
-    let moves = rules::apply_organize(&plan)?;
-    let entry = UndoEntry {
-        id: Uuid::new_v4().to_string(),
-        kind: "organize".into(),
-        created_at: Utc::now().to_rfc3339(),
-        moves,
-    };
-    let mut log = load_undo()?;
-    log.entries.push(entry.clone());
-    if log.entries.len() > 50 {
-        let skip = log.entries.len() - 50;
-        log.entries = log.entries.split_off(skip);
-    }
-    save_undo(&log)?;
-    let _ = ws;
-    Ok(entry)
+        let moves = rules::apply_organize(&plan)?;
+        let entry = UndoEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: "organize".into(),
+            created_at: Utc::now().to_rfc3339(),
+            moves,
+        };
+        let mut log = load_undo()?;
+        log.entries.push(entry.clone());
+        if log.entries.len() > 50 {
+            let skip = log.entries.len() - 50;
+            log.entries = log.entries.split_off(skip);
+        }
+        save_undo(&log)?;
+        Ok(entry)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("apply_organize task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -182,12 +197,16 @@ fn undo_last_organize() -> AppResult<String> {
 }
 
 #[tauri::command]
-fn create_snapshot(paths: Vec<String>, label: Option<String>) -> AppResult<snapshot::SnapshotMeta> {
-    let cfg = load_config()?;
-    for p in &paths {
-        ensure_inside_workspace(PathBuf::from(p).as_path(), &cfg.workspaces)?;
-    }
-    snapshot::create_snapshot(&paths, label.as_deref().unwrap_or(""))
+async fn create_snapshot(paths: Vec<String>, label: Option<String>) -> AppResult<snapshot::SnapshotMeta> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        for p in &paths {
+            ensure_inside_workspace(PathBuf::from(p).as_path(), &cfg.workspaces)?;
+        }
+        snapshot::create_snapshot(&paths, label.as_deref().unwrap_or(""))
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("create_snapshot task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -196,8 +215,17 @@ fn list_snapshots() -> AppResult<Vec<snapshot::SnapshotMeta>> {
 }
 
 #[tauri::command]
-fn restore_snapshot(id: String) -> AppResult<usize> {
-    snapshot::restore_snapshot(&id)
+async fn restore_snapshot(id: String) -> AppResult<usize> {
+    tauri::async_runtime::spawn_blocking(move || snapshot::restore_snapshot(&id))
+        .await
+        .map_err(|e| config::AppError::Message(format!("restore_snapshot task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn delete_snapshot(id: String) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || snapshot::delete_snapshot(&id))
+        .await
+        .map_err(|e| config::AppError::Message(format!("delete_snapshot task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -264,32 +292,40 @@ fn git_diff(path: String, file: Option<String>) -> AppResult<String> {
 }
 
 #[tauri::command]
-fn find_large_files(
+async fn find_large_files(
     workspace_id: String,
     top_n: Option<usize>,
 ) -> AppResult<Vec<indexer::LargeFileEntry>> {
-    let cfg = load_config()?;
-    let ws = cfg
-        .workspaces
-        .iter()
-        .find(|w| w.id == workspace_id)
-        .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
-    indexer::find_large_files(ws, top_n.unwrap_or(20))
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        indexer::find_large_files(ws, top_n.unwrap_or(20))
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("find_large_files task failed: {e}")))?
 }
 
 #[tauri::command]
-fn move_duplicates_to_review(
+async fn move_duplicates_to_review(
     workspace_id: String,
     duplicate_group: Vec<String>,
 ) -> AppResult<String> {
-    let cfg = load_config()?;
-    let ws = cfg
-        .workspaces
-        .iter()
-        .find(|w| w.id == workspace_id)
-        .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
-    let moved = indexer::move_to_review(&ws.path, &duplicate_group)?;
-    Ok(format!("Moved {} files to _DuplicatesReview", moved))
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        let moved = indexer::move_to_review(&ws.path, &duplicate_group)?;
+        Ok(format!("Moved {} files to _DuplicatesReview", moved))
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("move_duplicates task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -325,6 +361,7 @@ pub fn run() {
             create_snapshot,
             list_snapshots,
             restore_snapshot,
+            delete_snapshot,
             git_status,
             git_commit,
             git_diff,

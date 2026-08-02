@@ -5,6 +5,7 @@ interface VersionsPanelProps {
   onRefresh: () => void;
   onCreateFromSelected: () => void;
   onRestore: (id: string) => void;
+  onDelete: (id: string) => void;
 }
 
 export default function VersionsPanel({
@@ -12,6 +13,7 @@ export default function VersionsPanel({
   onRefresh,
   onCreateFromSelected,
   onRestore,
+  onDelete,
 }: VersionsPanelProps) {
   return (
     <section className="panel">
@@ -28,7 +30,12 @@ export default function VersionsPanel({
                 {s.created_at} · {s.files.length} files
               </span>
             </div>
-            <button onClick={() => onRestore(s.id)}>回滚</button>
+            <div className="row inline">
+              <button onClick={() => onRestore(s.id)}>回滚</button>
+              <button className="danger" onClick={() => onDelete(s.id)}>
+                删除
+              </button>
+            </div>
           </li>
         ))}
         {snapshots.length === 0 && (

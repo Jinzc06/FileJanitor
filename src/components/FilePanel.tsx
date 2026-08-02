@@ -12,6 +12,7 @@ interface FilePanelProps {
   onRefresh: () => void;
   onToggleSelect: (path: string) => void;
   onSnapshotSelected: () => void;
+  onClassifySelected: () => void;
   onScanDuplicates: () => void;
   onScanLargeFiles: () => void;
   onMoveToReview: (group: string[]) => void;
@@ -28,6 +29,7 @@ export default function FilePanel({
   onRefresh,
   onToggleSelect,
   onSnapshotSelected,
+  onClassifySelected,
   onScanDuplicates,
   onScanLargeFiles,
   onMoveToReview,
@@ -42,6 +44,7 @@ export default function FilePanel({
         />
         <button onClick={onRefresh}>刷新</button>
         <button onClick={onSnapshotSelected}>快照所选</button>
+        <button onClick={onClassifySelected}>AI 分类</button>
         <button onClick={onScanDuplicates}>查重</button>
         <button onClick={onScanLargeFiles}>大文件</button>
       </div>
