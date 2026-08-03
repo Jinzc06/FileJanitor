@@ -1,6 +1,6 @@
 [package]
 name = "filejanitor"
-version = "0.3.0"
+version = "0.3.2"
 description = "Local-first file organization and hybrid versioning for campus life"
 authors = ["FileJanitor Team"]
 edition = "2021"

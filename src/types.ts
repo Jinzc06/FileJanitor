@@ -97,6 +97,13 @@ export type ReviewItem = {
   original_path: string | null;
 };
 
+export type FilePreview = {
+  content: string;
+  truncated: boolean;
+  isBinary: boolean;
+  size: number;
+};
+
 export type Tab =
   | "workspaces"
   | "files"

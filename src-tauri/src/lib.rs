@@ -27,6 +27,88 @@ struct AppInfo {
     ai_enabled: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FilePreview {
+    content: String,
+    truncated: bool,
+    is_binary: bool,
+    size: u64,
+}
+
+/// 读取文本文件前若干字节用于预览。二进制文件（含 NUL 字节）只返回标记。
+#[tauri::command]
+async fn read_file_preview(path: String, max_bytes: Option<u64>) -> AppResult<FilePreview> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let p = PathBuf::from(&path);
+        ensure_inside_workspace(&p, &cfg.workspaces)?;
+        if !p.is_file() {
+            return Err(config::AppError::Message("Not a file".into()));
+        }
+        let meta = std::fs::metadata(&p)?;
+        let limit = max_bytes.unwrap_or(64 * 1024).min(1024 * 1024) as usize;
+        let mut buf = Vec::with_capacity(limit.min(meta.len() as usize + 1));
+        let mut f = std::fs::File::open(&p)?;
+        use std::io::Read;
+        f.take(limit as u64).read_to_end(&mut buf)?;
+        let is_binary = buf.contains(&0) || std::str::from_utf8(&buf).is_err();
+        let content = if is_binary {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&buf).to_string()
+        };
+        Ok(FilePreview {
+            content,
+            truncated: (meta.len() as usize) > limit,
+            is_binary,
+            size: meta.len(),
+        })
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("read_file_preview task failed: {e}")))?
+}
+
+/// 把当前配置导出为 JSON 文件（复制到用户指定位置）。
+#[tauri::command]
+fn export_config_to(path: String) -> AppResult<String> {
+    let src = config::config_path()?;
+    if !src.exists() {
+        return Err(config::AppError::Message("No config file yet".into()));
+    }
+    let dest = PathBuf::from(&path);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&src, &dest)?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+/// 从 JSON 文件导入配置：先备份当前配置，再覆盖。导入后前端需重新加载。
+#[tauri::command]
+fn import_config_from(path: String) -> AppResult<String> {
+    let src = PathBuf::from(&path);
+    if !src.is_file() {
+        return Err(config::AppError::Message("Config file not found".into()));
+    }
+    let raw = std::fs::read_to_string(&src)?;
+    let parsed: config::AppConfig =
+        serde_json::from_str(&raw).map_err(|e| config::AppError::Message(format!("Invalid config JSON: {e}")))?;
+
+    let cfg_path = config::config_path()?;
+    // Back up the current config before overwriting.
+    if cfg_path.exists() {
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        let bak = cfg_path.with_file_name(format!("config.json.bak-{stamp}"));
+        std::fs::copy(&cfg_path, &bak)?;
+    }
+    config::save_config(&parsed)?;
+    Ok(format!(
+        "Imported {} workspaces; previous config backed up",
+        parsed.workspaces.len()
+    ))
+}
+
 #[tauri::command]
 fn get_app_info() -> AppResult<AppInfo> {
     let cfg = load_config()?;
@@ -727,6 +809,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_app_info,
+            read_file_preview,
+            export_config_to,
+            import_config_from,
             list_workspaces,
             add_workspace,
             remove_workspace,
@@ -770,4 +855,80 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// Isolated data dir for config-related tests.
+    fn isolated() -> std::path::PathBuf {
+        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let p = tmp.path().to_path_buf();
+            std::env::set_var("FILEJANITOR_DATA_DIR", &p);
+            Box::leak(Box::new(tmp));
+            p
+        })
+        .clone()
+    }
+
+    fn ws_in(dir: &std::path::Path) -> Workspace {
+        Workspace {
+            id: "ws-1".into(),
+            name: "ws".into(),
+            path: dir.to_string_lossy().to_string(),
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_export_import_config_roundtrip() {
+        let dir = isolated();
+        let wsdir = tempfile::tempdir().unwrap();
+        let mut cfg = config::AppConfig {
+            auto_snapshot_before_organize: true,
+            ai_enabled: false,
+            ..Default::default()
+        };
+        cfg.workspaces.push(ws_in(wsdir.path()));
+        config::save_config(&cfg).unwrap();
+
+        let export = dir.join("exported-config.json");
+        let out = export_config_to(export.to_string_lossy().to_string()).unwrap();
+        assert_eq!(out, export.to_string_lossy().to_string());
+
+        // Mutate the live config, then import the export back
+        cfg.workspaces.clear();
+        config::save_config(&cfg).unwrap();
+        let msg = import_config_from(export.to_string_lossy().to_string()).unwrap();
+        assert!(msg.contains("Imported 1 workspaces"));
+
+        let reloaded = config::load_config().unwrap();
+        assert_eq!(reloaded.workspaces.len(), 1);
+        // Backup of the mutated config must exist
+        let backups = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("config.json.bak-"))
+            .count();
+        assert!(backups >= 1, "import must back up the previous config");
+    }
+
+    #[test]
+    fn test_import_config_rejects_garbage() {
+        let dir = isolated();
+        let bad = dir.join("bad.json");
+        fs::write(&bad, "{ not json ]").unwrap();
+        let result = import_config_from(bad.to_string_lossy().to_string());
+        assert!(result.is_err(), "garbage JSON must be rejected");
+    }
+
+    #[test]
+    fn test_import_config_rejects_non_file() {
+        let result = import_config_from("/nonexistent/definitely-missing.json".into());
+        assert!(result.is_err());
+    }
 }

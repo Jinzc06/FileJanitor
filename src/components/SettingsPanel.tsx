@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { AiProviderConfig } from "../types";
 
 interface SettingsPanelProps {
@@ -242,6 +244,62 @@ export default function SettingsPanel({
       <div className="setting-group">
         <h3>数据</h3>
         <p className="meta">数据目录：{dataDir || "…"}</p>
+        <div className="row inline">
+          <button
+            className="small"
+            onClick={async () => {
+              try {
+                await revealItemInDir(dataDir);
+              } catch (e) {
+                onNotify(String(e));
+              }
+            }}
+            disabled={!dataDir}
+          >
+            打开数据目录
+          </button>
+          <button
+            className="small"
+            onClick={async () => {
+              const target = await save({
+                title: "导出配置",
+                defaultPath: "filejanitor-config.json",
+                filters: [{ name: "JSON", extensions: ["json"] }],
+              });
+              if (!target) return;
+              try {
+                const p = await invoke<string>("export_config_to", { path: target });
+                onNotify(`配置已导出：${p}`);
+              } catch (e) {
+                onNotify(String(e));
+              }
+            }}
+          >
+            导出配置
+          </button>
+          <button
+            className="small"
+            onClick={async () => {
+              const picked = await open({
+                title: "导入配置",
+                multiple: false,
+                filters: [{ name: "JSON", extensions: ["json"] }],
+              });
+              if (!picked || Array.isArray(picked)) return;
+              try {
+                const msg = await invoke<string>("import_config_from", { path: picked });
+                onNotify(msg);
+                // 重新加载整个界面以反映新配置
+                window.location.reload();
+              } catch (e) {
+                onNotify(String(e));
+              }
+            }}
+          >
+            导入配置
+          </button>
+        </div>
+        <p className="meta">导入会先备份当前配置（config.json.bak-时间戳），随后自动刷新界面。</p>
       </div>
     </section>
   );

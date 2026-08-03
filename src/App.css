@@ -447,6 +447,45 @@ select {
 
 /* ── Maintenance panel ──────────────────────────────────────── */
 
+.preview-box {
+  margin-top: 14px;
+  padding: 12px;
+  background: color-mix(in srgb, var(--panel) 50%, white);
+  border-radius: 12px;
+}
+
+.preview-code {
+  max-height: 320px;
+  overflow: auto;
+  font-size: 0.82rem;
+  line-height: 1.4;
+  margin-top: 8px;
+}
+
+button.sortable {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+}
+
+button.sortable:hover {
+  color: var(--accent);
+}
+
+button.tiny {
+  font-size: 0.75rem;
+  padding: 2px 6px;
+  margin: 0;
+}
+
+tr.row-active td {
+  background: color-mix(in srgb, var(--accent) 12%, white);
+}
+
 .stat-cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
+import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./App.css";
 
 import type {
@@ -13,6 +14,7 @@ import type {
   AppInfo,
   LargeFileEntry,
   UndoEntry,
+  FilePreview,
 } from "./types";
 
 import Header from "./components/Header";
@@ -50,6 +52,8 @@ function App() {
   const [largeFiles, setLargeFiles] = useState<LargeFileEntry[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [dataDir, setDataDir] = useState("");
+  const [preview, setPreview] = useState<FilePreview | null>(null);
+  const [previewPath, setPreviewPath] = useState<string | null>(null);
   const fileOffsetRef = useRef(0);
 
   const active = useMemo(
@@ -224,6 +228,60 @@ function App() {
   }
 
   // ── Files ───────────────────────────────────────────────────
+
+  async function loadPreview(path: string) {
+    await run("读取预览…", async () => {
+      const p = await invoke<FilePreview>("read_file_preview", { path });
+      setPreview(p);
+      setPreviewPath(path);
+      setStatus(p.isBinary ? "二进制文件，无法预览" : `预览：${path}`);
+    });
+  }
+
+  function closePreview() {
+    setPreview(null);
+    setPreviewPath(null);
+  }
+
+  async function revealFile(path: string) {
+    try {
+      await revealItemInDir(path);
+    } catch (e) {
+      setStatus(String(e));
+    }
+  }
+
+  async function openFile(path: string) {
+    try {
+      await openPath(path);
+    } catch (e) {
+      setStatus(String(e));
+    }
+  }
+
+  async function trashSelected() {
+    if (!activeId) return;
+    const paths = [...selectedFiles];
+    if (paths.length === 0) {
+      setStatus("先勾选要删除的文件");
+      return;
+    }
+    const ok = await confirm(
+      `把选中的 ${paths.length} 个文件移到系统废纸篓？\n\n可从废纸篓恢复，但不再进入 FileJanitor 撤销记录。`,
+      { title: "移到废纸篓", kind: "warning" },
+    );
+    if (!ok) return;
+    await run("移入废纸篓…", async () => {
+      const n = await invoke<number>("trash_files", {
+        workspaceId: activeId,
+        paths,
+      });
+      setStatus(`已移入废纸篓 ${n} 个文件`);
+      setSelectedFiles(new Set());
+      setPreview(null);
+      await refreshFiles();
+    });
+  }
 
   async function scanDuplicates() {
     if (!activeId) return;
@@ -477,6 +535,8 @@ function App() {
             largeFiles={largeFiles}
             busy={busy}
             hasMore={hasMore}
+            preview={preview}
+            previewPath={previewPath}
             onQueryChange={setQuery}
             onRefresh={() => refreshFiles()}
             onLoadMore={loadMoreFiles}
@@ -486,6 +546,11 @@ function App() {
             onScanDuplicates={scanDuplicates}
             onScanLargeFiles={scanLargeFiles}
             onMoveToReview={moveToReview}
+            onPreviewFile={loadPreview}
+            onClosePreview={closePreview}
+            onRevealFile={revealFile}
+            onOpenFile={openFile}
+            onTrashSelected={trashSelected}
           />
         )}
 
