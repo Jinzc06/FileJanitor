@@ -322,6 +322,124 @@ pub fn workspace_stats(workspace: &Workspace) -> AppResult<WorkspaceStats> {
     })
 }
 
+// ── Batch rename ────────────────────────────────────────────────
+
+/// Rules applied to a batch rename. All fields are optional; an empty spec
+/// errors out.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RenameSpec {
+    /// Text to find in the filename stem and replace (all occurrences)
+    pub find: String,
+    /// Replacement for `find`
+    pub replace: String,
+    /// Prefix prepended to the stem
+    pub prefix: String,
+    /// Suffix appended to the stem (before the extension)
+    pub suffix: String,
+    /// Append a zero-padded counter (e.g. -001) to the stem
+    pub numbering: bool,
+    /// First counter value when numbering is on
+    pub start: u32,
+}
+
+/// Compute a preview plan for a batch rename. Paths must point at files
+/// inside the workspace. Collisions (two files mapping to the same name, or
+/// a target that already exists on disk) abort with a clear error rather
+/// than silently overwriting or deduplicating.
+pub fn preview_batch_rename(
+    workspace: &Workspace,
+    paths: &[String],
+    spec: &RenameSpec,
+) -> AppResult<crate::rules::OrganizePlan> {
+    let root = PathBuf::from(&workspace.path);
+    let root = root.canonicalize().unwrap_or(root);
+    if paths.is_empty() {
+        return Err(AppError::Message("No files selected".into()));
+    }
+    if spec.find.is_empty() && spec.prefix.is_empty() && spec.suffix.is_empty() && !spec.numbering {
+        return Err(AppError::Message(
+            "Rename spec is empty (set find/replace, prefix, suffix or numbering)".into(),
+        ));
+    }
+
+    // Resolve the input set to canonical paths so on-disk collision checks
+    // don't mistake the files being renamed for foreign occupiers.
+    let mut input: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut entries: Vec<(PathBuf, String, String)> = Vec::new(); // (path, stem, ext)
+    for p in paths {
+        let path = PathBuf::from(p);
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !canonical.starts_with(&root) {
+            return Err(AppError::Message(format!(
+                "Path outside workspace: {p}"
+            )));
+        }
+        if !canonical.is_file() {
+            return Err(AppError::Message(format!("Not a file: {p}")));
+        }
+        input.insert(canonical.clone());
+        let stem = canonical
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ext = canonical
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_string()))
+            .unwrap_or_default();
+        entries.push((canonical, stem, ext));
+    }
+
+    // Order matters for numbering: sort by current name so counters are
+    // stable and predictable.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut items = Vec::new();
+    let mut claimed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut counter = spec.start;
+    for (path, stem, ext) in entries {
+        let mut new_stem = stem.clone();
+        if !spec.find.is_empty() {
+            new_stem = new_stem.replace(&spec.find, &spec.replace);
+        }
+        new_stem = format!("{}{}{}", spec.prefix, new_stem, spec.suffix);
+        if spec.numbering {
+            new_stem = format!("{}-{:03}", new_stem, counter);
+            counter += 1;
+        }
+        let dest = path.with_file_name(format!("{new_stem}{ext}"));
+        if dest == path {
+            continue; // name unchanged
+        }
+        if claimed.contains(&dest) || (dest.exists() && !input.contains(&dest)) {
+            return Err(AppError::Message(format!(
+                "Target already exists: {}",
+                dest.to_string_lossy()
+            )));
+        }
+        claimed.insert(dest.clone());
+        items.push(crate::rules::OrganizePlanItem {
+            from: path.to_string_lossy().to_string(),
+            to: dest.to_string_lossy().to_string(),
+            reason: format!(
+                "批量重命名: {} → {}",
+                path.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                dest.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ),
+        });
+    }
+
+    if items.is_empty() {
+        return Err(AppError::Message(
+            "No files would change name (spec matches nothing)".into(),
+        ));
+    }
+    Ok(crate::rules::OrganizePlan { items, note: None })
+}
+
 // ── System trash ────────────────────────────────────────────────
 
 /// Send files (or dirs) to the OS trash. Paths are validated to be inside
@@ -492,5 +610,163 @@ mod tests {
         let sub = stats.top_dirs.iter().find(|d| d.name == "sub");
         assert!(sub.is_some());
         assert_eq!(sub.unwrap().files, 2);
+    }
+
+    // ── Batch rename ────────────────────────────────────────────
+
+    fn rename_paths(dir: &std::path::Path, names: &[&str]) -> Vec<String> {
+        names
+            .iter()
+            .map(|n| dir.join(n).to_string_lossy().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_rename_replace_and_prefix_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        touch(dir.path(), "homework_v1.pdf");
+        touch(dir.path(), "homework_v2.pdf");
+        touch(dir.path(), "notes.md");
+
+        let spec = RenameSpec {
+            find: "homework".into(),
+            replace: "final".into(),
+            prefix: "cs302_".into(),
+            suffix: "_done".into(),
+            numbering: false,
+            start: 0,
+        };
+        let plan = preview_batch_rename(&ws, &rename_paths(dir.path(), &["homework_v1.pdf", "homework_v2.pdf"]), &spec)
+            .unwrap();
+        assert_eq!(plan.items.len(), 2);
+        for item in &plan.items {
+            let name = std::path::Path::new(&item.to)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            assert!(name.starts_with("cs302_final_v"), "got {name}");
+            assert!(name.ends_with("_done.pdf"), "got {name}");
+        }
+        // notes.md untouched
+        assert!(
+            plan.items.iter().all(|i| !i.from.contains("notes.md")),
+            "unselected files must never appear in the plan"
+        );
+    }
+
+    #[test]
+    fn test_rename_numbering_is_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        touch(dir.path(), "b.txt");
+        touch(dir.path(), "a.txt");
+        touch(dir.path(), "c.txt");
+
+        let spec = RenameSpec {
+            find: String::new(),
+            replace: String::new(),
+            prefix: "img_".into(),
+            suffix: String::new(),
+            numbering: true,
+            start: 1,
+        };
+        let plan = preview_batch_rename(&ws, &rename_paths(dir.path(), &["a.txt", "b.txt", "c.txt"]), &spec)
+            .unwrap();
+        let names: Vec<String> = plan
+            .items
+            .iter()
+            .map(|i| {
+                std::path::Path::new(&i.to)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        // Sorted by current name: a → 001, b → 002, c → 003
+        assert_eq!(names, vec!["img_a-001.txt", "img_b-002.txt", "img_c-003.txt"]);
+    }
+
+    #[test]
+    fn test_rename_collision_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        touch(dir.path(), "one.txt");
+        touch(dir.path(), "two.txt");
+        touch(dir.path(), "existing.txt"); // on-disk occupier of the target
+
+        // two.txt → existing.txt collides with a real file
+        let spec = RenameSpec {
+            find: "two".into(),
+            replace: "existing".into(),
+            ..Default::default()
+        };
+        let result = preview_batch_rename(
+            &ws,
+            &rename_paths(dir.path(), &["two.txt"]),
+            &spec,
+        );
+        assert!(result.is_err(), "collision with existing file must error");
+        assert!(result.unwrap_err().to_string().contains("already exists"));
+    }
+
+    #[test]
+    fn test_rename_never_clobbers_selected_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        touch(dir.path(), "a.txt");
+        touch(dir.path(), "b.txt");
+
+        // a → b while b is also selected: b's own rename is a no-op (skipped),
+        // so the plan must contain exactly one item and never overwrite b.
+        let spec = RenameSpec {
+            find: "a".into(),
+            replace: "b".into(),
+            ..Default::default()
+        };
+        let plan = preview_batch_rename(
+            &ws,
+            &rename_paths(dir.path(), &["a.txt", "b.txt"]),
+            &spec,
+        )
+        .unwrap();
+        assert_eq!(plan.items.len(), 1, "unchanged file must be skipped");
+        assert!(plan.items[0].from.ends_with("a.txt"));
+        assert!(plan.items[0].to.ends_with("b.txt"));
+    }
+
+    #[test]
+    fn test_rename_empty_spec_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        touch(dir.path(), "a.txt");
+        let result = preview_batch_rename(
+            &ws,
+            &rename_paths(dir.path(), &["a.txt"]),
+            &RenameSpec::default(),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_rename_refuses_outside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        let victim = outside.path().join("x.txt");
+        fs::write(&victim, b"x").unwrap();
+
+        let spec = RenameSpec {
+            prefix: "p_".into(),
+            ..Default::default()
+        };
+        let result = preview_batch_rename(
+            &ws,
+            &[victim.to_string_lossy().to_string()],
+            &spec,
+        );
+        assert!(result.is_err(), "paths outside the workspace must be refused");
     }
 }

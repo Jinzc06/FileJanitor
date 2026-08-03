@@ -1,5 +1,11 @@
-import { useState } from "react";
-import type { FileEntry, LargeFileEntry, FilePreview } from "../types";
+import { useEffect, useRef, useState } from "react";
+import type {
+  DuplicateGroup,
+  FileEntry,
+  FilePreview,
+  LargeFileEntry,
+  RenameSpec,
+} from "../types";
 import { formatSize } from "../types";
 
 interface FilePanelProps {
@@ -7,12 +13,13 @@ interface FilePanelProps {
   query: string;
   activeName: string | null;
   selectedFiles: Set<string>;
-  duplicates: string[][];
+  duplicates: DuplicateGroup[];
   largeFiles: LargeFileEntry[];
   busy: string | null;
   hasMore: boolean;
   preview: FilePreview | null;
   previewPath: string | null;
+  searchFocusTick: number;
   onQueryChange: (q: string) => void;
   onRefresh: () => void;
   onLoadMore: () => void;
@@ -27,6 +34,7 @@ interface FilePanelProps {
   onRevealFile: (path: string) => void;
   onOpenFile: (path: string) => void;
   onTrashSelected: () => void;
+  onPreviewRename: (paths: string[], spec: RenameSpec) => void;
 }
 
 type SortKey = "name" | "size" | "modified";
@@ -50,6 +58,7 @@ export default function FilePanel({
   hasMore,
   preview,
   previewPath,
+  searchFocusTick,
   onQueryChange,
   onRefresh,
   onLoadMore,
@@ -64,9 +73,25 @@ export default function FilePanel({
   onRevealFile,
   onOpenFile,
   onTrashSelected,
+  onPreviewRename,
 }: FilePanelProps) {
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
+  const [showRename, setShowRename] = useState(false);
+  const [renameSpec, setRenameSpec] = useState<RenameSpec>({
+    find: "",
+    replace: "",
+    prefix: "",
+    suffix: "",
+    numbering: false,
+    start: 1,
+  });
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  // ⌘/Ctrl+F focus
+  useEffect(() => {
+    if (searchFocusTick > 0) searchRef.current?.focus();
+  }, [searchFocusTick]);
 
   function toggleSort(key: SortKey) {
     if (sortKey === key) {
@@ -92,7 +117,8 @@ export default function FilePanel({
     <section className="panel">
       <div className="row">
         <input
-          placeholder="搜索文件名…"
+          ref={searchRef}
+          placeholder="搜索文件名…（⌘F）"
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
         />
@@ -118,7 +144,53 @@ export default function FilePanel({
         >
           移到废纸篓（{selectedCount}）
         </button>
+        <button onClick={() => setShowRename((v) => !v)} title="批量重命名所选文件">
+          {showRename ? "收起重命名" : "批量重命名"}
+        </button>
       </div>
+
+      {showRename && (
+        <div className="rename-bar">
+          <input
+            placeholder="查找"
+            value={renameSpec.find}
+            onChange={(e) => setRenameSpec({ ...renameSpec, find: e.target.value })}
+          />
+          <input
+            placeholder="替换为"
+            value={renameSpec.replace}
+            onChange={(e) => setRenameSpec({ ...renameSpec, replace: e.target.value })}
+          />
+          <input
+            placeholder="前缀"
+            value={renameSpec.prefix}
+            onChange={(e) => setRenameSpec({ ...renameSpec, prefix: e.target.value })}
+          />
+          <input
+            placeholder="后缀（扩展名前）"
+            value={renameSpec.suffix}
+            onChange={(e) => setRenameSpec({ ...renameSpec, suffix: e.target.value })}
+          />
+          <label className="inline-label">
+            <input
+              type="checkbox"
+              checked={renameSpec.numbering}
+              onChange={(e) => setRenameSpec({ ...renameSpec, numbering: e.target.checked })}
+            />
+            编号 -001
+          </label>
+          <button
+            className="small"
+            disabled={!activeName || !!busy}
+            onClick={() => onPreviewRename([...selectedFiles], renameSpec)}
+          >
+            预览重命名（{selectedCount}）
+          </button>
+          <button className="small" onClick={() => setShowRename(false)}>
+            收起
+          </button>
+        </div>
+      )}
       {!activeName && <p className="empty">先选择一个工作区</p>}
       <div className="table-wrap">
         <table>
@@ -216,13 +288,25 @@ export default function FilePanel({
 
       {duplicates.length > 0 && (
         <div className="dupes">
-          <h3>重复组（{duplicates.length}）</h3>
+          <h3>
+            重复组（{duplicates.length}）
+            <span className="meta">
+              {" "}
+              共可释放 {formatSize(duplicates.reduce((s, g) => s + g.wasted, 0))}
+            </span>
+          </h3>
           {duplicates.slice(0, 10).map((g, i) => (
             <div key={i} className="dupe-group">
-              <pre>{g.join("\n")}</pre>
-              <button className="small" onClick={() => onMoveToReview(g)}>
-                移到复核区
-              </button>
+              <pre>{g.paths.join("\n")}</pre>
+              <div className="row inline">
+                <em className="muted">
+                  {g.paths.length} 份 × {formatSize(g.bytes)}，可释放{" "}
+                  {formatSize(g.wasted)}
+                </em>
+                <button className="small" onClick={() => onMoveToReview(g.paths)}>
+                  移到复核区
+                </button>
+              </div>
             </div>
           ))}
         </div>

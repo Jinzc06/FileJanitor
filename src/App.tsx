@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
 import type {
@@ -15,7 +16,10 @@ import type {
   LargeFileEntry,
   UndoEntry,
   FilePreview,
+  DuplicateGroup,
+  RenameSpec,
 } from "./types";
+import { formatSize } from "./types";
 
 import Header from "./components/Header";
 import TabNav from "./components/TabNav";
@@ -48,8 +52,9 @@ function App() {
   const [autoSnapshot, setAutoSnapshot] = useState(true);
   const [status, setStatus] = useState("Ready");
   const [busy, setBusy] = useState<string | null>(null);
-  const [duplicates, setDuplicates] = useState<string[][]>([]);
+  const [duplicates, setDuplicates] = useState<DuplicateGroup[]>([]);
   const [largeFiles, setLargeFiles] = useState<LargeFileEntry[]>([]);
+  const [searchFocusTick, setSearchFocusTick] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [dataDir, setDataDir] = useState("");
   const [preview, setPreview] = useState<FilePreview | null>(null);
@@ -139,6 +144,53 @@ function App() {
       if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
     };
   }, [tab, query, refreshFiles]);
+
+  // Auto-refresh when the backend watcher reports filesystem changes.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let timer: number | null = null;
+    (async () => {
+      try {
+        unlisten = await listen("fs-changed", () => {
+          if (tab !== "files" && tab !== "versions") return;
+          if (timer) window.clearTimeout(timer);
+          timer = window.setTimeout(() => {
+            refreshFiles().catch((e) => setStatus(String(e)));
+          }, 300);
+        });
+      } catch (e) {
+        setStatus(String(e));
+      }
+    })();
+    return () => {
+      unlisten?.();
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [tab, refreshFiles]);
+
+  // Keyboard shortcuts: ⌘/Ctrl+F focus search, ⌘/Ctrl+R refresh, ⌘/Ctrl+Enter apply plan.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const k = e.key.toLowerCase();
+      if (k === "f") {
+        e.preventDefault();
+        setTab("files");
+        setSearchFocusTick((t) => t + 1);
+      } else if (k === "r") {
+        e.preventDefault();
+        if (tab === "files" || tab === "versions") {
+          refreshFiles().catch((err) => setStatus(String(err)));
+        }
+      } else if (k === "enter" && tab === "organize" && (plan?.items.length ?? 0) > 0) {
+        e.preventDefault();
+        applyOrganize();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tab, plan, refreshFiles]);
 
   // ── Workspace actions ──────────────────────────────────────
 
@@ -304,11 +356,30 @@ function App() {
   async function scanDuplicates() {
     if (!activeId) return;
     await run("查重中…", async () => {
-      const groups = await invoke<string[][]>("find_duplicates", {
+      const groups = await invoke<DuplicateGroup[]>("find_duplicates", {
         workspaceId: activeId,
       });
       setDuplicates(groups);
-      setStatus(`Found ${groups.length} duplicate groups`);
+      const total = groups.reduce((s, g) => s + g.wasted, 0);
+      setStatus(`Found ${groups.length} duplicate groups (可释放 ${formatSize(total)})`);
+    });
+  }
+
+  async function previewRename(paths: string[], spec: RenameSpec) {
+    if (!activeId) return;
+    if (paths.length === 0) {
+      setStatus("先勾选要重命名的文件");
+      return;
+    }
+    await run("批量重命名预览…", async () => {
+      const p = await invoke<OrganizePlan>("preview_batch_rename", {
+        workspaceId: activeId,
+        paths,
+        spec,
+      });
+      setPlan(p);
+      setStatus(`重命名预览: ${p.items.length} 个文件将改名`);
+      setTab("organize");
     });
   }
 
@@ -569,6 +640,8 @@ function App() {
             onRevealFile={revealFile}
             onOpenFile={openFile}
             onTrashSelected={trashSelected}
+            onPreviewRename={previewRename}
+            searchFocusTick={searchFocusTick}
           />
         )}
 

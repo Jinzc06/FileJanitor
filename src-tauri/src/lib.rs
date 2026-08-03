@@ -1,6 +1,7 @@
 mod ai;
 mod categories;
 mod config;
+mod fs_watch;
 mod git_bridge;
 mod indexer;
 mod maintain;
@@ -154,6 +155,7 @@ fn add_workspace(path: String, name: Option<String>) -> AppResult<Workspace> {
     };
     cfg.workspaces.push(ws.clone());
     save_config(&cfg)?;
+    fs_watch::sync();
     Ok(ws)
 }
 
@@ -166,6 +168,7 @@ fn remove_workspace(id: String) -> AppResult<()> {
         return Err(config::AppError::Message("Workspace not found".into()));
     }
     save_config(&cfg)?;
+    fs_watch::sync();
     Ok(())
 }
 
@@ -190,7 +193,7 @@ async fn list_files(
 }
 
 #[tauri::command]
-async fn find_duplicates(workspace_id: String) -> AppResult<Vec<Vec<String>>> {
+async fn find_duplicates(workspace_id: String) -> AppResult<Vec<indexer::DuplicateGroup>> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config()?;
         let ws = cfg
@@ -203,6 +206,27 @@ async fn find_duplicates(workspace_id: String) -> AppResult<Vec<Vec<String>>> {
     })
     .await
     .map_err(|e| config::AppError::Message(format!("find_duplicates task failed: {e}")))?
+}
+
+/// 批量重命名预览：生成与整理同格式的计划，确认后走同一套
+/// 预览 → 执行 → 撤销 管线。
+#[tauri::command]
+async fn preview_batch_rename(
+    workspace_id: String,
+    paths: Vec<String>,
+    spec: maintain::RenameSpec,
+) -> AppResult<rules::OrganizePlan> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        maintain::preview_batch_rename(ws, &paths, &spec)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("preview_batch_rename task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -821,6 +845,10 @@ fn ai_provider_name() -> AppResult<String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            fs_watch::init(app.handle().clone());
+            Ok(())
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -833,6 +861,7 @@ pub fn run() {
             remove_workspace,
             list_files,
             find_duplicates,
+            preview_batch_rename,
             get_default_rules,
             get_organize_rules,
             set_organize_rules,

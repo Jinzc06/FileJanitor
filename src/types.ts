@@ -69,6 +69,21 @@ export type LargeFileEntry = {
   suggestion: string;
 };
 
+export type DuplicateGroup = {
+  paths: string[];
+  bytes: number;
+  wasted: number;
+};
+
+export type RenameSpec = {
+  find: string;
+  replace: string;
+  prefix: string;
+  suffix: string;
+  numbering: boolean;
+  start: number;
+};
+
 export type CategoryStat = { category: string; files: number; size: number };
 export type DirStat = { name: string; files: number; size: number };
 export type WorkspaceStats = {

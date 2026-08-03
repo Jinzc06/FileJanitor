@@ -44,6 +44,17 @@ pub struct LargeFileEntry {
     pub suggestion: String,
 }
 
+/// A set of files with identical content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateGroup {
+    /// All member paths (any one of them can be kept)
+    pub paths: Vec<String>,
+    /// Size of each member (they are all equal)
+    pub bytes: u64,
+    /// Recoverable space: bytes × (members − 1)
+    pub wasted: u64,
+}
+
 pub fn list_files(
     workspace: &Workspace,
     query: Option<&str>,
@@ -139,14 +150,14 @@ pub(crate) fn collect_git_roots(root: &Path) -> Vec<PathBuf> {
     roots
 }
 
-pub fn find_duplicates(files: &[FileEntry]) -> Vec<Vec<String>> {
+pub fn find_duplicates(files: &[FileEntry]) -> Vec<DuplicateGroup> {
     use std::collections::HashMap;
     let mut by_size: HashMap<u64, Vec<&FileEntry>> = HashMap::new();
     for f in files.iter().filter(|f| !f.is_dir && f.size > 0) {
         by_size.entry(f.size).or_default().push(f);
     }
     let mut groups = Vec::new();
-    for (_size, group) in by_size {
+    for (size, group) in by_size {
         if group.len() < 2 {
             continue;
         }
@@ -158,10 +169,16 @@ pub fn find_duplicates(files: &[FileEntry]) -> Vec<Vec<String>> {
         }
         for (_h, paths) in by_hash {
             if paths.len() > 1 {
-                groups.push(paths);
+                groups.push(DuplicateGroup {
+                    wasted: size * (paths.len() as u64 - 1),
+                    bytes: size,
+                    paths,
+                });
             }
         }
     }
+    // Biggest savings first
+    groups.sort_by_key(|g| std::cmp::Reverse(g.wasted));
     groups
 }
 
@@ -607,9 +624,11 @@ mod tests {
         let files = list_files(&ws, None, 100, 0).unwrap();
         let groups = find_duplicates(&files);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].len(), 2);
-        assert!(groups[0].contains(&a.to_string_lossy().to_string()));
-        assert!(groups[0].contains(&b.to_string_lossy().to_string()));
+        assert_eq!(groups[0].paths.len(), 2);
+        assert!(groups[0].paths.contains(&a.to_string_lossy().to_string()));
+        assert!(groups[0].paths.contains(&b.to_string_lossy().to_string()));
+        assert_eq!(groups[0].bytes, 4);
+        assert_eq!(groups[0].wasted, 4, "one redundant copy of 4 bytes");
     }
 
     #[test]

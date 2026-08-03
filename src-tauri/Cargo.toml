@@ -1,6 +1,6 @@
 [package]
 name = "filejanitor"
-version = "0.3.3"
+version = "0.4.0"
 description = "Local-first file organization and hybrid versioning for campus life"
 authors = ["FileJanitor Team"]
 edition = "2021"
@@ -28,6 +28,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio = { version = "1", features = ["full"] }
 keyring = "3"
 trash = "5"
+notify = "8"
 
 [dev-dependencies]
 tempfile = "3"
