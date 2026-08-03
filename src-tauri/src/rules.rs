@@ -154,6 +154,181 @@ fn unique_dest(dest_dir: &Path, stem: &str, ext: &str, reserved: &HashSet<PathBu
     }
 }
 
+// ── AI-assisted organize plan ───────────────────────────────────
+
+/// How many unmatched files a single AI-organize run will ask the provider
+/// about. Protects both the API bill and the UI from pathological workspaces.
+pub const AI_ORGANIZE_MAX_FILES: usize = 300;
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    path: PathBuf,
+    name: String,
+    ext: String,
+    size: u64,
+}
+
+/// Build an organize plan in two phases:
+/// 1. Rule phase — every file matched by `rules` gets a deterministic move
+///    (identical to `preview_organize_with_depth`).
+/// 2. AI phase — files the rules don't touch are classified through
+///    `classify_batch` (provider + disk cache), and each answer becomes a
+///    move into the suggested category folder. Files already sitting in the
+///    category the AI suggests (dest == path) are left alone.
+///
+/// The classifier callback receives `(name, extension, size)` triples and
+/// must return one category per input (None = leave the file alone).
+pub fn preview_ai_organize(
+    root: &Path,
+    rules: &[OrganizeRule],
+    max_depth: usize,
+    classify_batch: &dyn Fn(&[(String, String, u64)]) -> Vec<Option<String>>,
+) -> AppResult<OrganizePlan> {
+    if !root.is_dir() {
+        return Err(AppError::Message("Workspace root is not a directory".into()));
+    }
+
+    let target_names: std::collections::HashSet<&str> =
+        rules.iter().map(|r| r.target_dir.as_str()).collect();
+    let mut reserved: HashSet<PathBuf> = HashSet::new();
+    let mut items = Vec::new();
+    let mut unmatched: Vec<Candidate> = Vec::new();
+
+    for entry in WalkDir::new(root)
+        .max_depth(max_depth)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                !skip_dir(&name) && !target_names.contains(name.as_ref())
+            } else {
+                true
+            }
+        })
+        .filter_map(|e| e.ok())
+    {
+        let path = entry.path();
+        if path == root || !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+
+        // Rule phase: first matching rule wins.
+        let mut matched = false;
+        for rule in rules {
+            let ext_ok = rule
+                .extension
+                .as_ref()
+                .map(|e| e.eq_ignore_ascii_case(&ext))
+                .unwrap_or(true);
+            let name_ok = rule
+                .name_contains
+                .as_ref()
+                .map(|s| name.to_lowercase().contains(&s.to_lowercase()))
+                .unwrap_or(true);
+            if !(ext_ok && name_ok) {
+                continue;
+            }
+            if rule.extension.is_none() && rule.name_contains.is_none() {
+                continue;
+            }
+
+            let dest_dir = root.join(&rule.target_dir);
+            let dest_path = dest_dir.join(&name);
+            if dest_path != path {
+                let dest = if dest_path.exists() || reserved.contains(&dest_path) {
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file".into());
+                    unique_dest(&dest_dir, &stem, &ext, &reserved)
+                } else {
+                    dest_path
+                };
+                reserved.insert(dest.clone());
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
+                items.push(OrganizePlanItem {
+                    from: path.to_string_lossy().to_string(),
+                    to: dest.to_string_lossy().to_string(),
+                    reason: format!("matched rule → {}  (from {})", rule.target_dir, rel),
+                });
+            }
+            matched = true;
+            break;
+        }
+        if matched {
+            continue;
+        }
+
+        // AI phase candidate
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        unmatched.push(Candidate {
+            path: path.to_path_buf(),
+            name,
+            ext,
+            size,
+        });
+    }
+
+    // AI phase: classify unmatched files in one batched call.
+    if !unmatched.is_empty() {
+        unmatched.truncate(AI_ORGANIZE_MAX_FILES);
+        let triples: Vec<(String, String, u64)> = unmatched
+            .iter()
+            .map(|c| (c.name.clone(), c.ext.clone(), c.size))
+            .collect();
+        let cats = classify_batch(&triples);
+
+        for (c, cat) in unmatched.into_iter().zip(cats) {
+            let Some(cat) = cat else { continue };
+            let dest_dir = root.join(&cat);
+            let dest_path = dest_dir.join(&c.name);
+            if dest_path == c.path {
+                continue; // already filed correctly
+            }
+            let dest = if dest_path.exists() || reserved.contains(&dest_path) {
+                let stem = c
+                    .path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".into());
+                let ext = if c.ext.is_empty() {
+                    String::new()
+                } else {
+                    format!(".{}", c.ext)
+                };
+                unique_dest(&dest_dir, &stem, &ext, &reserved)
+            } else {
+                dest_path
+            };
+            reserved.insert(dest.clone());
+            let rel = c
+                .path
+                .strip_prefix(root)
+                .unwrap_or(&c.path)
+                .to_string_lossy()
+                .to_string();
+            items.push(OrganizePlanItem {
+                from: c.path.to_string_lossy().to_string(),
+                to: dest.to_string_lossy().to_string(),
+                reason: format!("AI 分类建议 → {}  (from {})", cat, rel),
+            });
+        }
+    }
+
+    items.sort_by(|a, b| a.from.cmp(&b.from));
+    Ok(OrganizePlan { items })
+}
+
 /// Validate the plan up front (all sources exist, no target collisions),
 /// then move each item; if any move fails, roll back the ones already done
 /// so a failure never leaves a half-applied, un-undoable state.
@@ -427,5 +602,73 @@ mod tests {
 
         let pptx = plan.items.iter().find(|i| i.from.contains("slides.pptx"));
         assert!(pptx.is_none(), "too-deep file should be skipped");
+    }
+
+    /// A fake classifier: .xyz → "Custom/XYZ", everything else → None.
+    fn fake_classifier(files: &[(String, String, u64)]) -> Vec<Option<String>> {
+        files
+            .iter()
+            .map(|(_, ext, _)| {
+                if ext == "xyz" {
+                    Some("Custom/XYZ".into())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_preview_ai_organize_merges_rules_and_ai() {
+        let (root, _tmp) = temp_workspace();
+        touch(&root, "lecture.pdf"); // rule phase → Docs/PDF
+        touch(&root, "blob.xyz"); // AI phase → Custom/XYZ
+        touch(&root, "mystery.zzz"); // no rule, AI says None → untouched
+
+        let plan = preview_ai_organize(&root, &default_course_rules(), 3, &fake_classifier)
+            .expect("ai preview succeed");
+
+        let pdf = plan.items.iter().find(|i| i.from.ends_with("lecture.pdf"));
+        assert!(pdf.is_some(), "rule-matched file should be in the plan");
+        assert!(pdf.unwrap().to.contains("Docs/PDF"));
+
+        let xyz = plan.items.iter().find(|i| i.from.ends_with("blob.xyz"));
+        assert!(xyz.is_some(), "ai-classified file should be in the plan");
+        assert!(xyz.unwrap().to.contains("Custom/XYZ"));
+        assert!(xyz.unwrap().reason.contains("AI 分类建议"));
+
+        let bin = plan.items.iter().find(|i| i.from.ends_with("mystery.zzz"));
+        assert!(bin.is_none(), "unclassified file should be left alone");
+    }
+
+    #[test]
+    fn test_preview_ai_organize_skips_correctly_filed() {
+        let (root, _tmp) = temp_workspace();
+        // Already inside the AI-suggested category → no move
+        touch(&root, "Custom/XYZ/keep.xyz");
+
+        let plan =
+            preview_ai_organize(&root, &default_course_rules(), 3, &fake_classifier)
+                .expect("ai preview succeed");
+        assert!(
+            plan.items.is_empty(),
+            "a file already in its AI category must not move"
+        );
+    }
+
+    #[test]
+    fn test_preview_ai_organize_name_collisions_get_suffix() {
+        let (root, _tmp) = temp_workspace();
+        touch(&root, "a/one.xyz");
+        touch(&root, "b/one.xyz"); // same name, same AI category
+
+        let plan = preview_ai_organize(&root, &default_course_rules(), 3, &fake_classifier)
+            .expect("ai preview succeed");
+        assert_eq!(plan.items.len(), 2);
+        let mut dests: Vec<&str> = plan.items.iter().map(|i| i.to.as_str()).collect();
+        dests.sort_unstable();
+        dests.dedup();
+        assert_eq!(dests.len(), 2, "AI plan targets must be unique");
+        assert!(dests.iter().any(|d| d.ends_with("one-1.xyz")));
     }
 }

@@ -392,3 +392,55 @@ select {
   color: var(--ink);
   font: inherit;
 }
+
+/* ── Rule editor (organize) ─────────────────────────────────── */
+
+.rule-editor {
+  margin: 12px 0;
+}
+
+.rule-table-wrap {
+  margin-top: 8px;
+  padding: 12px;
+  background: color-mix(in srgb, var(--panel) 50%, white);
+  border-radius: 12px;
+}
+
+.rule-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.rule-table th {
+  text-align: left;
+  font-weight: 600;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.rule-table td {
+  padding: 4px 6px;
+}
+
+.rule-table input {
+  width: 100%;
+  padding: 4px 8px;
+}
+
+/* ── Test-connection feedback ───────────────────────────────── */
+
+.error-text {
+  color: var(--danger);
+  font-size: 0.9rem;
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.ok-text {
+  color: var(--accent);
+  font-size: 0.9rem;
+  margin: 0;
+  word-break: break-all;
+}

@@ -177,6 +177,18 @@ function App() {
     });
   }
 
+  async function previewAiOrganize() {
+    if (!activeId) return;
+    await run("AI 智能整理中…", async () => {
+      const p = await invoke<OrganizePlan>("preview_ai_organize", {
+        workspaceId: activeId,
+      });
+      setPlan(p);
+      setStatus(`AI 整理预览: ${p.items.length} moves`);
+      setTab("organize");
+    });
+  }
+
   async function applyOrganize() {
     if (!activeId || !plan) return;
     const ok = await confirm(
@@ -385,23 +397,26 @@ function App() {
   // ── AI ──────────────────────────────────────────────────────
 
   async function classifySelected() {
-    const file = files.find(
+    const selected = files.filter(
       (f) => !f.is_dir && selectedFiles.has(f.path),
     );
-    if (!file) {
-      setStatus("先勾选一个文件，再点 AI 分类");
+    if (selected.length === 0) {
+      setStatus("先勾选文件，再点 AI 分类");
       return;
     }
-    await run("AI 分类中…", async () => {
-      const cat = await invoke<string | null>("ai_classify_file", {
-        name: file.name,
-        extension: file.extension,
-        size: file.size,
-      });
+    await run(`AI 分类中（${selected.length} 个）…`, async () => {
+      const results = await invoke<[string, string | null][]>(
+        "ai_classify_batch",
+        { paths: selected.map((f) => f.path) },
+      );
+      const byPath = new Map(results);
+      const hits = selected.filter((f) => byPath.get(f.path));
+      if (hits.length === 0) {
+        setStatus("AI 未识别所选文件");
+        return;
+      }
       setStatus(
-        cat
-          ? `AI 分类建议：${file.relative_path} → ${cat}`
-          : `AI 未识别：${file.relative_path}`,
+        `AI 分类完成：${hits.length}/${selected.length} 个有建议（如 ${hits[0].relative_path} → ${byPath.get(hits[0].path)}）`,
       );
     });
   }
@@ -480,6 +495,7 @@ function App() {
             activeName={active?.name ?? null}
             busy={busy}
             onPreview={previewOrganize}
+            onPreviewAi={previewAiOrganize}
             onApply={applyOrganize}
           />
         )}

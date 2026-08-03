@@ -127,6 +127,37 @@ fn get_default_rules() -> Vec<OrganizeRule> {
     default_course_rules()
 }
 
+#[derive(Serialize)]
+struct RulesInfo {
+    /// true when a custom rule set is saved (false = built-in defaults)
+    custom: bool,
+    rules: Vec<OrganizeRule>,
+}
+
+#[tauri::command]
+fn get_organize_rules() -> AppResult<RulesInfo> {
+    let cfg = load_config()?;
+    Ok(match cfg.organize_rules {
+        Some(rules) => RulesInfo {
+            custom: true,
+            rules,
+        },
+        None => RulesInfo {
+            custom: false,
+            rules: default_course_rules(),
+        },
+    })
+}
+
+/// Persist custom rules (`Some`) or fall back to built-in defaults (`None`).
+#[tauri::command]
+fn set_organize_rules(rules: Option<Vec<OrganizeRule>>) -> AppResult<RulesInfo> {
+    let mut cfg = load_config()?;
+    cfg.organize_rules = rules;
+    save_config(&cfg)?;
+    get_organize_rules()
+}
+
 #[tauri::command]
 async fn preview_organize(
     workspace_id: String,
@@ -139,11 +170,39 @@ async fn preview_organize(
             .iter()
             .find(|w| w.id == workspace_id)
             .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
-        let rules = rules.unwrap_or_else(default_course_rules);
+        // Explicit rules win; otherwise use saved custom rules, then defaults.
+        let rules = match rules {
+            Some(r) => r,
+            None => cfg.organize_rules.clone().unwrap_or_else(default_course_rules),
+        };
         rules::preview_organize(PathBuf::from(&ws.path).as_path(), &rules)
     })
     .await
     .map_err(|e| config::AppError::Message(format!("preview_organize task failed: {e}")))?
+}
+
+/// AI 智能整理：规则匹配 + AI 批量分类（含磁盘缓存），生成完整整理方案。
+/// 分类只对规则未覆盖的文件进行，单次最多 `AI_ORGANIZE_MAX_FILES` 个。
+#[tauri::command]
+async fn preview_ai_organize(workspace_id: String) -> AppResult<OrganizePlan> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        let provider = ai::create_provider(&cfg.ai_provider);
+        let rules = cfg.organize_rules.clone().unwrap_or_else(default_course_rules);
+        rules::preview_ai_organize(
+            PathBuf::from(&ws.path).as_path(),
+            &rules,
+            3,
+            &|files| ai::classify_with_cache(provider.as_ref(), files),
+        )
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("preview_ai_organize task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -249,19 +308,23 @@ async fn delete_snapshot(id: String) -> AppResult<()> {
 }
 
 #[tauri::command]
-fn git_status(path: String) -> AppResult<git_bridge::GitStatus> {
-    let cfg = load_config()?;
-    let mut status = git_bridge::git_status(PathBuf::from(&path).as_path())?;
-    if cfg.ai_enabled {
-        let provider = ai::create_provider(&cfg.ai_provider);
-        if !status.changed_files.is_empty() {
-            let suggestion = provider.suggest_commit_message(&status.branch, &status.changed_files);
-            if !suggestion.trim().is_empty() {
-                status.suggested_message = suggestion;
+async fn git_status(path: String) -> AppResult<git_bridge::GitStatus> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let mut status = git_bridge::git_status(PathBuf::from(&path).as_path())?;
+        if cfg.ai_enabled {
+            let provider = ai::create_provider(&cfg.ai_provider);
+            if !status.changed_files.is_empty() {
+                let suggestion = provider.suggest_commit_message(&status.branch, &status.changed_files);
+                if !suggestion.trim().is_empty() {
+                    status.suggested_message = suggestion;
+                }
             }
         }
-    }
-    Ok(status)
+        Ok(status)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("git_status task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -346,11 +409,15 @@ fn get_auto_snapshot() -> AppResult<bool> {
 }
 
 #[tauri::command]
-fn git_ai_message(path: String) -> AppResult<String> {
-    let cfg = load_config()?;
-    let provider = ai::create_provider(&cfg.ai_provider);
-    let status = git_bridge::git_status(PathBuf::from(&path).as_path())?;
-    Ok(provider.suggest_commit_message(&status.branch, &status.changed_files))
+async fn git_ai_message(path: String) -> AppResult<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let provider = ai::create_provider(&cfg.ai_provider);
+        let status = git_bridge::git_status(PathBuf::from(&path).as_path())?;
+        Ok(provider.suggest_commit_message(&status.branch, &status.changed_files))
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("git_ai_message task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -415,10 +482,69 @@ async fn move_duplicates_to_review(
 }
 
 #[tauri::command]
-fn ai_classify_file(name: String, extension: String, size: u64) -> AppResult<Option<String>> {
-    let cfg = load_config()?;
-    let provider = ai::create_provider(&cfg.ai_provider);
-    Ok(provider.classify_file(&name, &extension, size))
+async fn ai_classify_file(name: String, extension: String, size: u64) -> AppResult<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let provider = ai::create_provider(&cfg.ai_provider);
+        Ok(ai::classify_with_cache(provider.as_ref(), &[(name, extension, size)])
+            .into_iter()
+            .next()
+            .flatten())
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("ai_classify_file task failed: {e}")))?
+}
+
+/// 批量 AI 分类（含缓存）。返回与输入一一对应的 (path, category) 列表。
+#[tauri::command]
+async fn ai_classify_batch(
+    paths: Vec<String>,
+) -> AppResult<Vec<(String, Option<String>)>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        const MAX: usize = 200;
+        let cfg = load_config()?;
+        let provider = ai::create_provider(&cfg.ai_provider);
+        let mut out = Vec::with_capacity(paths.len().min(MAX));
+        for chunk in paths.chunks(MAX) {
+            let triples: Vec<(String, String, u64)> = chunk
+                .iter()
+                .map(|p| {
+                    let path = PathBuf::from(p);
+                    let name = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let ext = path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    (name, ext, size)
+                })
+                .collect();
+            let cats = ai::classify_with_cache(provider.as_ref(), &triples);
+            for (p, cat) in chunk.iter().zip(cats) {
+                out.push((p.clone(), cat));
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("ai_classify_batch task failed: {e}")))?
+}
+
+/// 验证当前 AI 提供者可用（端点可达 + Key 有效），返回确认信息。
+#[tauri::command]
+async fn ai_test_connection() -> AppResult<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let provider = ai::create_provider(&cfg.ai_provider);
+        provider
+            .test_connection()
+            .map_err(|e| config::AppError::Message(e))
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("ai_test_connection task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -441,7 +567,10 @@ pub fn run() {
             list_files,
             find_duplicates,
             get_default_rules,
+            get_organize_rules,
+            set_organize_rules,
             preview_organize,
+            preview_ai_organize,
             apply_organize,
             undo_last_organize,
             create_snapshot,
@@ -461,6 +590,8 @@ pub fn run() {
             find_large_files,
             move_duplicates_to_review,
             ai_classify_file,
+            ai_classify_batch,
+            ai_test_connection,
             ai_provider_name,
         ])
         .run(tauri::generate_context!())

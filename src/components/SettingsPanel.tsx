@@ -29,6 +29,51 @@ export default function SettingsPanel({
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("gpt-4.1-nano");
   const [keyStored, setKeyStored] = useState(false);
+  const [preset, setPreset] = useState("custom");
+  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+
+  const PRESETS: Record<string, { endpoint: string; model: string }> = {
+    custom: { endpoint: "", model: "" },
+    openai: {
+      endpoint: "https://api.openai.com/v1/chat/completions",
+      model: "gpt-4.1-nano",
+    },
+    deepseek: {
+      endpoint: "https://api.deepseek.com/v1/chat/completions",
+      model: "deepseek-chat",
+    },
+    qwen: {
+      endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+      model: "qwen-plus",
+    },
+    ollama: {
+      endpoint: "http://localhost:11434/v1/chat/completions",
+      model: "qwen2.5:7b",
+    },
+  };
+
+  function applyPreset(p: string) {
+    setPreset(p);
+    const v = PRESETS[p];
+    if (p !== "custom") {
+      setEndpoint(v.endpoint);
+      setModel(v.model);
+    }
+  }
+
+  async function testConnection() {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const msg = await invoke<string>("ai_test_connection");
+      setTestResult(msg);
+    } catch (e) {
+      setTestResult(`连接失败：${String(e)}`);
+    } finally {
+      setTesting(false);
+    }
+  }
 
   const applyConfig = useCallback((cfg: AiProviderConfig) => {
     setProviderCfg(cfg);
@@ -118,6 +163,16 @@ export default function SettingsPanel({
         {providerCfg.type === "llm" && (
           <div className="llm-config">
             <label className="block">
+              服务预设
+              <select value={preset} onChange={(e) => applyPreset(e.target.value)}>
+                <option value="custom">自定义（OpenAI 兼容）</option>
+                <option value="openai">OpenAI</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="qwen">通义千问（阿里云）</option>
+                <option value="ollama">Ollama（本地）</option>
+              </select>
+            </label>
+            <label className="block">
               API 端点
               <input
                 value={endpoint}
@@ -134,7 +189,7 @@ export default function SettingsPanel({
                 placeholder={
                   keyStored
                     ? "已保存到系统钥匙串，留空保持不变"
-                    : "sk-…"
+                    : "sk-…（Ollama 本地可留空）"
                 }
               />
             </label>
@@ -151,11 +206,22 @@ export default function SettingsPanel({
                 placeholder="gpt-4.1-nano"
               />
             </label>
-            <button onClick={() => saveConfig("llm")}>保存 LLM 配置</button>
+            <div className="row inline">
+              <button onClick={() => saveConfig("llm")}>保存 LLM 配置</button>
+              <button className="small" onClick={testConnection} disabled={testing}>
+                {testing ? "测试中…" : "测试连接"}
+              </button>
+            </div>
+            {testResult && (
+              <p className={testResult.startsWith("连接失败") ? "error-text" : "ok-text"}>
+                {testResult}
+              </p>
+            )}
             <p className="meta">
               {keyStored
                 ? "API Key 已存入系统钥匙串（keychain），不会写入配置文件。"
                 : "Key 会随配置文件保存（当前环境无法使用钥匙串）。"}
+              AI 分类结果会缓存在数据目录，重复整理不会重复计费。
             </p>
           </div>
         )}

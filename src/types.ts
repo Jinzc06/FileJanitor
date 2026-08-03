@@ -24,6 +24,14 @@ export type OrganizePlanItem = {
 
 export type OrganizePlan = { items: OrganizePlanItem[] };
 
+export type OrganizeRule = {
+  extension: string | null;
+  name_contains: string | null;
+  target_dir: string;
+};
+
+export type RulesInfo = { custom: boolean; rules: OrganizeRule[] };
+
 export type SnapshotMeta = {
   id: string;
   label: string;

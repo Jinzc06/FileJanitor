@@ -53,6 +53,9 @@ pub struct AppConfig {
     pub ai_enabled: bool,
     #[serde(default)]
     pub ai_provider: crate::ai::AiProviderConfig,
+    /// Custom organize rules. `None` = use the built-in category table.
+    #[serde(default)]
+    pub organize_rules: Option<Vec<crate::rules::OrganizeRule>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
