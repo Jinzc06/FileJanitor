@@ -201,6 +201,12 @@ pub fn keychain_delete(account: &str) -> Result<(), String> {
     entry.delete_credential().map_err(|e| e.to_string())
 }
 
+/// Serializes every test that mutates FILEJANITOR_DATA_DIR across all
+/// modules (ai cache, snapshot, config roundtrip) — env vars are
+/// process-global, so parallel tests would stomp each other.
+#[cfg(test)]
+pub(crate) static TEST_DATA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;

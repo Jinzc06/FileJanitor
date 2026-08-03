@@ -349,6 +349,29 @@ pub fn trash_paths(workspace: &Workspace, paths: &[String]) -> AppResult<usize> 
     Ok(trashed)
 }
 
+/// Permanently delete the workspace-internal trash staging area
+/// (`.filejanitor/trash/` — where empty-dir cleanup parks directories).
+/// Returns how many items were purged. This is NOT undoable.
+pub fn purge_internal_trash(workspace: &Workspace) -> AppResult<usize> {
+    let root = PathBuf::from(&workspace.path);
+    let trash_root = root.join(".filejanitor").join("trash");
+    if !trash_root.is_dir() {
+        return Ok(0);
+    }
+    let mut purged = 0usize;
+    for entry in fs::read_dir(&trash_root)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if path.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+        purged += 1;
+    }
+    Ok(purged)
+}
+
 // ── Helpers ─────────────────────────────────────────────────────
 
 #[cfg(test)]

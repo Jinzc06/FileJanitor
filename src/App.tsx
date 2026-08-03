@@ -78,7 +78,7 @@ function App() {
     setWorkspaces(list);
     if (!activeId && list.length > 0) setActiveId(list[0].id);
     if (activeId && !list.some((w) => w.id === activeId)) {
-      setActiveId(list[0]?.id ?? "");
+      selectWorkspace(list[0]?.id ?? "");
     }
   }, [activeId]);
 
@@ -126,14 +126,32 @@ function App() {
     })();
   }, []);
 
-  // Refresh files when tab changes to files/versions
+  // Refresh files when tab changes to files/versions. Search input is
+  // debounced so typing doesn't trigger a full backend walk per keystroke.
+  const searchTimerRef = useRef<number | null>(null);
   useEffect(() => {
-    if (tab === "files" || tab === "versions") {
+    if (tab !== "files" && tab !== "versions") return;
+    if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
+    searchTimerRef.current = window.setTimeout(() => {
       refreshFiles().catch((e) => setStatus(String(e)));
-    }
-  }, [tab, refreshFiles]);
+    }, query ? 300 : 0);
+    return () => {
+      if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
+    };
+  }, [tab, query, refreshFiles]);
 
   // ── Workspace actions ──────────────────────────────────────
+
+  /** Switch workspace and clear per-workspace UI state. */
+  function selectWorkspace(id: string) {
+    setActiveId(id);
+    setSelectedFiles(new Set());
+    setPreview(null);
+    setPreviewPath(null);
+    setDuplicates([]);
+    setLargeFiles([]);
+    setPlan(null);
+  }
 
   async function addWorkspace() {
     const selected = await open({ directory: true, multiple: false });
@@ -145,7 +163,7 @@ function App() {
       });
       setStatus(`Added workspace: ${ws.name}`);
       await refreshWorkspaces();
-      setActiveId(ws.id);
+      selectWorkspace(ws.id);
     } catch (e) {
       setStatus(String(e));
     }
@@ -518,7 +536,7 @@ function App() {
             activeId={activeId}
             dataDir={dataDir}
             busy={busy}
-            onSetActive={setActiveId}
+            onSetActive={selectWorkspace}
             onAdd={addWorkspace}
             onRemove={removeWorkspace}
             onUndoOrganize={undoOrganize}

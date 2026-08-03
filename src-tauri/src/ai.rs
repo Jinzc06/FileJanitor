@@ -550,6 +550,9 @@ mod tests {
     #[test]
     fn test_cache_roundtrip_with_fake_provider() {
         // Isolated data dir so the real user cache is never touched.
+        let _g = crate::config::TEST_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         std::env::set_var("FILEJANITOR_DATA_DIR", tmp.path());
         AI_CACHE.get_or_init(|| Mutex::new(AiCache { map: HashMap::new(), order: VecDeque::new() }));

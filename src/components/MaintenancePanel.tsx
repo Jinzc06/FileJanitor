@@ -94,6 +94,21 @@ export default function MaintenancePanel({
     });
   }
 
+  async function purgeTrash() {
+    if (!activeId) return;
+    const ok = await confirm(
+      "永久删除工作区内部暂存区（.filejanitor/trash）里的所有内容？\n\n其中是被清理的空文件夹，删除后无法恢复（也不能撤销）。",
+      { title: "清空暂存区", kind: "warning" },
+    );
+    if (!ok) return;
+    await run("清空暂存区…", async () => {
+      const n = await invoke<number>("purge_internal_trash", {
+        workspaceId: activeId,
+      });
+      onNotify(`已永久清空暂存区 ${n} 项`);
+    });
+  }
+
   // ── Stale files ──────────────────────────────────────────────
 
   async function scanStale() {
@@ -265,6 +280,14 @@ export default function MaintenancePanel({
             disabled={emptySel.size === 0 || !!busy}
           >
             清理所选（{emptySel.size}）
+          </button>
+          <button
+            className="small danger"
+            onClick={purgeTrash}
+            disabled={!enabled || !!busy}
+            title="永久删除 .filejanitor/trash 中的内容"
+          >
+            清空暂存区
           </button>
         </div>
         {emptyDirs.length > 0 && (

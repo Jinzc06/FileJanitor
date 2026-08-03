@@ -667,6 +667,22 @@ async fn trash_files(workspace_id: String, paths: Vec<String>) -> AppResult<usiz
     .map_err(|e| config::AppError::Message(format!("trash_files task failed: {e}")))?
 }
 
+/// 永久清空工作区内部暂存区（空文件夹清理暂存处）。不可撤销。
+#[tauri::command]
+async fn purge_internal_trash(workspace_id: String) -> AppResult<usize> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        maintain::purge_internal_trash(ws)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("purge_internal_trash task failed: {e}")))?
+}
+
 #[tauri::command]
 async fn list_review_items(workspace_id: String) -> AppResult<Vec<indexer::ReviewItem>> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -845,6 +861,7 @@ pub fn run() {
             find_stale_files,
             workspace_stats,
             trash_files,
+            purge_internal_trash,
             list_review_items,
             restore_review_item,
             delete_review_item,
@@ -875,6 +892,13 @@ mod tests {
         .clone()
     }
 
+    /// Hold the crate-wide data-dir lock for the whole test.
+    fn lock_data() -> std::sync::MutexGuard<'static, ()> {
+        config::TEST_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     fn ws_in(dir: &std::path::Path) -> Workspace {
         Workspace {
             id: "ws-1".into(),
@@ -886,6 +910,7 @@ mod tests {
 
     #[test]
     fn test_export_import_config_roundtrip() {
+        let _g = lock_data();
         let dir = isolated();
         let wsdir = tempfile::tempdir().unwrap();
         let mut cfg = config::AppConfig {
@@ -919,6 +944,7 @@ mod tests {
 
     #[test]
     fn test_import_config_rejects_garbage() {
+        let _g = lock_data();
         let dir = isolated();
         let bad = dir.join("bad.json");
         fs::write(&bad, "{ not json ]").unwrap();

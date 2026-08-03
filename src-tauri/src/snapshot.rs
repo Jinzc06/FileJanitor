@@ -229,10 +229,15 @@ mod tests {
         })
     }
 
-    fn setup() -> MutexGuard<'static, ()> {
+    fn setup() -> (MutexGuard<'static, ()>, MutexGuard<'static, ()>) {
+        // Hold the crate-wide data-dir lock for the WHOLE test (env var is
+        // process-global), then the snapshot-internal lock for ordering.
+        let crate_lock = crate::config::TEST_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("FILEJANITOR_DATA_DIR", isolated_data_dir());
-        guard
+        (crate_lock, guard)
     }
 
     use std::sync::MutexGuard;
