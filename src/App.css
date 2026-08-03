@@ -445,6 +445,11 @@ select {
   word-break: break-all;
 }
 
+.warn-text {
+  color: var(--danger);
+  font-size: 0.9rem;
+}
+
 /* ── Maintenance panel ──────────────────────────────────────── */
 
 .preview-box {

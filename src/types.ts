@@ -22,7 +22,7 @@ export type OrganizePlanItem = {
   reason: string;
 };
 
-export type OrganizePlan = { items: OrganizePlanItem[] };
+export type OrganizePlan = { items: OrganizePlanItem[]; note?: string | null };
 
 export type OrganizeRule = {
   extension: string | null;

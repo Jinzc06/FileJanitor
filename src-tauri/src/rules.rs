@@ -26,6 +26,9 @@ pub struct OrganizePlanItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrganizePlan {
     pub items: Vec<OrganizePlanItem>,
+    /// Human-readable caveat, e.g. when the AI batch was capped.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// Preview organize by walking the workspace tree recursively.
@@ -133,7 +136,7 @@ pub fn preview_organize_with_depth(
             break;
         }
     }
-    Ok(OrganizePlan { items })
+    Ok(OrganizePlan { items, note: None })
 }
 
 /// Pick `stem.ext`, `stem-1.ext`, `stem-2.ext`, … skipping existing paths
@@ -280,7 +283,15 @@ pub fn preview_ai_organize(
     }
 
     // AI phase: classify unmatched files in one batched call.
+    let mut note: Option<String> = None;
     if !unmatched.is_empty() {
+        if unmatched.len() > AI_ORGANIZE_MAX_FILES {
+            note = Some(format!(
+                "规则未覆盖的文件共 {} 个，AI 分类仅处理了前 {} 个（单次上限）",
+                unmatched.len(),
+                AI_ORGANIZE_MAX_FILES
+            ));
+        }
         unmatched.truncate(AI_ORGANIZE_MAX_FILES);
         let triples: Vec<(String, String, u64)> = unmatched
             .iter()
@@ -326,7 +337,7 @@ pub fn preview_ai_organize(
     }
 
     items.sort_by(|a, b| a.from.cmp(&b.from));
-    Ok(OrganizePlan { items })
+    Ok(OrganizePlan { items, note })
 }
 
 /// Validate the plan up front (all sources exist, no target collisions),

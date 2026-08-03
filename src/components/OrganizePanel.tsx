@@ -194,7 +194,9 @@ export default function OrganizePanel({
 
       {!plan && <p className="empty">点击「预览规则整理」或「AI 智能整理」查看将要移动的文件。</p>}
       {plan && (
-        <ul className="list">
+        <>
+          {plan.note && <p className="hint warn-text">{plan.note}</p>}
+          <ul className="list">
           {plan.items.map((it) => (
             <li key={it.from} className="item col">
               <code>{it.from}</code>
@@ -205,7 +207,8 @@ export default function OrganizePanel({
           {plan.items.length === 0 && (
             <li className="empty">没有需要移动的文件。</li>
           )}
-        </ul>
+          </ul>
+        </>
       )}
     </section>
   );
