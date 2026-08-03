@@ -364,7 +364,6 @@ pub fn preview_batch_rename(
 
     // Resolve the input set to canonical paths so on-disk collision checks
     // don't mistake the files being renamed for foreign occupiers.
-    let mut input: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut entries: Vec<(PathBuf, String, String)> = Vec::new(); // (path, stem, ext)
     for p in paths {
         let path = PathBuf::from(p);
@@ -377,7 +376,6 @@ pub fn preview_batch_rename(
         if !canonical.is_file() {
             return Err(AppError::Message(format!("Not a file: {p}")));
         }
-        input.insert(canonical.clone());
         let stem = canonical
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -393,10 +391,11 @@ pub fn preview_batch_rename(
     // stable and predictable.
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut items = Vec::new();
-    let mut claimed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    // Pass 1: compute every destination, skipping no-ops.
+    let mut planned: Vec<(PathBuf, String, String, PathBuf)> = Vec::new(); // (path, stem, ext, dest)
+    let mut moved_away: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut counter = spec.start;
-    for (path, stem, ext) in entries {
+    for (path, stem, ext) in &entries {
         let mut new_stem = stem.clone();
         if !spec.find.is_empty() {
             new_stem = new_stem.replace(&spec.find, &spec.replace);
@@ -407,10 +406,26 @@ pub fn preview_batch_rename(
             counter += 1;
         }
         let dest = path.with_file_name(format!("{new_stem}{ext}"));
-        if dest == path {
+        if dest == *path {
             continue; // name unchanged
         }
-        if claimed.contains(&dest) || (dest.exists() && !input.contains(&dest)) {
+        moved_away.insert(path.clone());
+        planned.push((path.clone(), stem.clone(), ext.clone(), dest));
+    }
+
+    // Pass 2: validate collisions with the full picture in hand.
+    let mut items = Vec::new();
+    let mut claimed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for (path, _stem, _ext, dest) in planned {
+        if claimed.contains(&dest) {
+            return Err(AppError::Message(format!(
+                "两个文件会重命名为同一个名字: {}",
+                dest.to_string_lossy()
+            )));
+        }
+        // A target still occupied by a file that is NOT itself being renamed
+        // away would clobber real data — refuse.
+        if dest.exists() && !moved_away.contains(&dest) {
             return Err(AppError::Message(format!(
                 "Target already exists: {}",
                 dest.to_string_lossy()
@@ -719,22 +734,72 @@ mod tests {
         touch(dir.path(), "a.txt");
         touch(dir.path(), "b.txt");
 
-        // a → b while b is also selected: b's own rename is a no-op (skipped),
-        // so the plan must contain exactly one item and never overwrite b.
+        // a → b while b is also selected but b itself stays put: the rename
+        // would clobber b, so the preview must refuse.
         let spec = RenameSpec {
             find: "a".into(),
             replace: "b".into(),
             ..Default::default()
         };
-        let plan = preview_batch_rename(
+        let result = preview_batch_rename(
             &ws,
             &rename_paths(dir.path(), &["a.txt", "b.txt"]),
             &spec,
-        )
-        .unwrap();
-        assert_eq!(plan.items.len(), 1, "unchanged file must be skipped");
-        assert!(plan.items[0].from.ends_with("a.txt"));
-        assert!(plan.items[0].to.ends_with("b.txt"));
+        );
+        assert!(result.is_err(), "rename onto an unmoved selected file must be refused");
+    }
+
+    #[test]
+    fn test_rename_blocked_by_unmoved_occupier() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        touch(dir.path(), "a.txt");
+        touch(dir.path(), "b.txt");
+
+        // a → b where b exists on disk and is NOT part of the selection:
+        // must be refused at preview time.
+        let spec = RenameSpec {
+            find: "a".into(),
+            replace: "b".into(),
+            ..Default::default()
+        };
+        let result = preview_batch_rename(&ws, &rename_paths(dir.path(), &["a.txt"]), &spec);
+        assert!(result.is_err(), "unmoved occupier must block the rename");
+    }
+
+    #[test]
+    fn test_rename_chain_moves_occupier_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        touch(dir.path(), "a.txt");
+        touch(dir.path(), "b.txt");
+
+        // b.txt itself gets renamed (suffix "_old") so it vacates its name —
+        // no collision, both files rename cleanly.
+        let spec = RenameSpec {
+            find: String::new(),
+            replace: String::new(),
+            prefix: String::new(),
+            suffix: "_old".into(),
+            numbering: false,
+            start: 0,
+        };
+        let plan = preview_batch_rename(&ws, &rename_paths(dir.path(), &["b.txt", "a.txt"]), &spec)
+            .unwrap();
+        assert_eq!(plan.items.len(), 2);
+        let names: Vec<String> = plan
+            .items
+            .iter()
+            .map(|i| {
+                std::path::Path::new(&i.to)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        assert!(names.contains(&"b_old.txt".to_string()));
+        assert!(names.contains(&"a_old.txt".to_string()));
     }
 
     #[test]
