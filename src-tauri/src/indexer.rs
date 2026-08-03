@@ -127,7 +127,7 @@ pub fn list_files(
 
 /// Find all Git repository roots under `root` (including `root` itself) in a
 /// single walk. Skips descending into repos so nested repos are not double-walked.
-fn collect_git_roots(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn collect_git_roots(root: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut walk = WalkDir::new(root).follow_links(false).into_iter();
     while let Some(Ok(entry)) = walk.next() {
@@ -322,7 +322,217 @@ pub fn move_to_review(workspace_path: &str, group: &[String]) -> AppResult<Vec<M
             to: dest.to_string_lossy().to_string(),
         });
     }
+    append_review_manifest(&review_dir, &moves)?;
     Ok(moves)
+}
+
+// ── Duplicate review area (复核区) ──────────────────────────────
+//
+// `_DuplicatesReview/` holds files pulled out of the tree. A small manifest
+// next to them records where each file came from, so the review area can
+// offer "restore to original location" long after the undo log has rotated.
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewEntry {
+    pub moved_from: String,
+    pub moved_to: String,
+    pub moved_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewItem {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub original_path: Option<String>,
+}
+
+fn review_manifest_path(root: &Path) -> PathBuf {
+    root.join("_DuplicatesReview").join("_manifest.json")
+}
+
+fn load_review_manifest(root: &Path) -> Vec<ReviewEntry> {
+    let path = review_manifest_path(root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_review_manifest(root: &Path, entries: &[ReviewEntry]) -> AppResult<()> {
+    let path = review_manifest_path(root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(entries)?)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn append_review_manifest(review_dir: &Path, moves: &[MoveRecord]) -> AppResult<()> {
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let root = review_dir
+        .parent()
+        .unwrap_or(review_dir)
+        .to_path_buf();
+    let mut entries = load_review_manifest(&root);
+    let now = chrono::Utc::now().to_rfc3339();
+    for m in moves {
+        entries.push(ReviewEntry {
+            moved_from: m.from.clone(),
+            moved_to: m.to.clone(),
+            moved_at: now.clone(),
+        });
+    }
+    save_review_manifest(&root, &entries)
+}
+
+/// List everything currently in the review area, joined with manifest
+/// origin info. Stale manifest entries (file already gone) are pruned.
+pub fn list_review_items(workspace: &Workspace) -> AppResult<Vec<ReviewItem>> {
+    let root = PathBuf::from(&workspace.path);
+    if !root.is_dir() {
+        return Err(AppError::Message("Workspace path is not a directory".into()));
+    }
+    let review_dir = root.join("_DuplicatesReview");
+    if !review_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = load_review_manifest(&root);
+    let manifest: std::collections::HashMap<String, String> = entries
+        .iter()
+        .map(|e| (e.moved_to.clone(), e.moved_from.clone()))
+        .collect();
+
+    let mut items = Vec::new();
+    let mut keep_entries: Vec<ReviewEntry> = Vec::new();
+    for entry in WalkDir::new(&review_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if entry.depth() == 0 || !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        let abs = path.to_string_lossy().to_string();
+        let original_path = manifest.get(&abs).cloned();
+        items.push(ReviewItem {
+            original_path,
+            path: abs.clone(),
+            name: entry.file_name().to_string_lossy().to_string(),
+            size: meta.len(),
+            modified_ms: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        });
+        // Keep manifest entries whose target still exists
+        if let Some(e) = entries.iter().find(|e| e.moved_to == abs) {
+            keep_entries.push(e.clone());
+        }
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // Prune stale manifest entries
+    if keep_entries.len() != entries.len() {
+        entries = keep_entries;
+        let _ = save_review_manifest(&root, &entries);
+    }
+    Ok(items)
+}
+
+/// Move a review-area file back to its original location (when known).
+/// If the original spot is occupied, the file gets a `-1` suffix so nothing
+/// is ever overwritten. Returns the move for the undo log.
+pub fn restore_review_item(workspace: &Workspace, path: &str) -> AppResult<MoveRecord> {
+    let root = PathBuf::from(&workspace.path);
+    let root = root.canonicalize().unwrap_or(root);
+    let src = PathBuf::from(path);
+    let canonical = src.canonicalize().unwrap_or_else(|_| src.clone());
+    if !canonical.starts_with(&root.join("_DuplicatesReview")) {
+        return Err(AppError::Message(format!(
+            "Refusing to restore path outside review area: {path}"
+        )));
+    }
+
+    let mut entries = load_review_manifest(&root);
+    let idx = entries.iter().position(|e| {
+        PathBuf::from(&e.moved_to)
+            .canonicalize()
+            .map(|c| c == canonical)
+            .unwrap_or(false)
+            || e.moved_to == path
+    });
+    let entry = idx
+        .map(|i| entries.remove(i))
+        .ok_or_else(|| AppError::Message("No origin recorded for this file".into()))?;
+
+    let dest = {
+        let original = PathBuf::from(&entry.moved_from);
+        if !original.exists() {
+            original
+        } else {
+            // Original occupied: restore alongside with a counter suffix.
+            let stem = original
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let ext = original
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy().to_string()))
+                .unwrap_or_default();
+            let mut n = 0u32;
+            loop {
+                n += 1;
+                let name = format!("{stem}-restored-{n}{ext}");
+                let candidate = original.with_file_name(&name);
+                if !candidate.exists() {
+                    break candidate;
+                }
+            }
+        }
+    };
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    move_file(&src, &dest)?;
+    save_review_manifest(&root, &entries)?;
+
+    Ok(MoveRecord {
+        from: entry.moved_to,
+        to: dest.to_string_lossy().to_string(),
+    })
+}
+
+/// Send a review-area file to the OS trash and forget its manifest entry.
+pub fn delete_review_item(workspace: &Workspace, path: &str) -> AppResult<()> {
+    let root = PathBuf::from(&workspace.path);
+    let root = root.canonicalize().unwrap_or(root);
+    let src = PathBuf::from(path);
+    let canonical = src.canonicalize().unwrap_or_else(|_| src.clone());
+    if !canonical.starts_with(&root.join("_DuplicatesReview")) {
+        return Err(AppError::Message(format!(
+            "Refusing to delete path outside review area: {path}"
+        )));
+    }
+    trash::delete(&src).map_err(|e| AppError::Message(format!("Trash failed: {e}")))?;
+
+    let mut entries = load_review_manifest(&root);
+    let before = entries.len();
+    entries.retain(|e| e.moved_to != path);
+    if entries.len() != before {
+        save_review_manifest(&root, &entries)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ const TABS: readonly { id: Tab; label: string }[] = [
   { id: "organize", label: "整理" },
   { id: "versions", label: "版本" },
   { id: "git", label: "Git" },
+  { id: "maintain", label: "维护" },
   { id: "settings", label: "设置" },
 ];
 

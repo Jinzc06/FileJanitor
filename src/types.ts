@@ -69,7 +69,42 @@ export type LargeFileEntry = {
   suggestion: string;
 };
 
-export type Tab = "workspaces" | "files" | "organize" | "versions" | "git" | "settings";
+export type CategoryStat = { category: string; files: number; size: number };
+export type DirStat = { name: string; files: number; size: number };
+export type WorkspaceStats = {
+  total_files: number;
+  total_dirs: number;
+  total_size: number;
+  git_files: number;
+  by_category: CategoryStat[];
+  top_dirs: DirStat[];
+};
+
+export type StaleFileEntry = {
+  path: string;
+  relative_path: string;
+  name: string;
+  size: number;
+  modified_ms: number;
+  days_old: number;
+};
+
+export type ReviewItem = {
+  path: string;
+  name: string;
+  size: number;
+  modified_ms: number;
+  original_path: string | null;
+};
+
+export type Tab =
+  | "workspaces"
+  | "files"
+  | "organize"
+  | "versions"
+  | "git"
+  | "maintain"
+  | "settings";
 export type AppInfo = { name: string; version: string; data_dir: string; ai_enabled: boolean };
 
 export function formatSize(n: number) {

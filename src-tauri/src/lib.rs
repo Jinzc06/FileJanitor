@@ -3,6 +3,7 @@ mod categories;
 mod config;
 mod git_bridge;
 mod indexer;
+mod maintain;
 mod rules;
 mod snapshot;
 
@@ -481,6 +482,171 @@ async fn move_duplicates_to_review(
     .map_err(|e| config::AppError::Message(format!("move_duplicates task failed: {e}")))?
 }
 
+// ── Maintenance & cleanup ───────────────────────────────────────
+
+#[tauri::command]
+async fn find_empty_dirs(workspace_id: String) -> AppResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        maintain::find_empty_dirs(ws)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("find_empty_dirs task failed: {e}")))?
+}
+
+/// 删除空文件夹：移入工作区 `.filejanitor/trash/` 暂存（可撤销）。
+#[tauri::command]
+async fn delete_empty_dirs(
+    workspace_id: String,
+    dirs: Vec<String>,
+) -> AppResult<UndoEntry> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        let moves = maintain::delete_empty_dirs(ws, &dirs)?;
+        if moves.is_empty() {
+            return Err(config::AppError::Message("No directories were removed".into()));
+        }
+        let entry = UndoEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: "cleanup".into(),
+            workspace_id: Some(ws.id.clone()),
+            created_at: Utc::now().to_rfc3339(),
+            moves,
+        };
+        let mut log = load_undo()?;
+        log.entries.push(entry.clone());
+        if log.entries.len() > 50 {
+            let skip = log.entries.len() - 50;
+            log.entries = log.entries.split_off(skip);
+        }
+        save_undo(&log)?;
+        Ok(entry)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("delete_empty_dirs task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn find_stale_files(
+    workspace_id: String,
+    days: u64,
+) -> AppResult<Vec<maintain::StaleFileEntry>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        maintain::find_stale_files(ws, days)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("find_stale_files task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn workspace_stats(workspace_id: String) -> AppResult<maintain::WorkspaceStats> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        maintain::workspace_stats(ws)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("workspace_stats task failed: {e}")))?
+}
+
+/// 移到系统废纸篓（macOS 废纸篓/回收站，可从中恢复）。
+#[tauri::command]
+async fn trash_files(workspace_id: String, paths: Vec<String>) -> AppResult<usize> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        maintain::trash_paths(ws, &paths)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("trash_files task failed: {e}")))?
+}
+
+#[tauri::command]
+async fn list_review_items(workspace_id: String) -> AppResult<Vec<indexer::ReviewItem>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        indexer::list_review_items(ws)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("list_review_items task failed: {e}")))?
+}
+
+/// 复核区文件恢复到原位置（原位置被占用时加 -restored-N 后缀）。
+#[tauri::command]
+async fn restore_review_item(workspace_id: String, path: String) -> AppResult<UndoEntry> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        let m = indexer::restore_review_item(ws, &path)?;
+        let entry = UndoEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: "restore".into(),
+            workspace_id: Some(ws.id.clone()),
+            created_at: Utc::now().to_rfc3339(),
+            moves: vec![m],
+        };
+        let mut log = load_undo()?;
+        log.entries.push(entry.clone());
+        if log.entries.len() > 50 {
+            let skip = log.entries.len() - 50;
+            log.entries = log.entries.split_off(skip);
+        }
+        save_undo(&log)?;
+        Ok(entry)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("restore_review_item task failed: {e}")))?
+}
+
+/// 复核区文件移入系统废纸篓，并从 manifest 移除记录。
+#[tauri::command]
+async fn delete_review_item(workspace_id: String, path: String) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
+        indexer::delete_review_item(ws, &path)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("delete_review_item task failed: {e}")))?
+}
+
 #[tauri::command]
 async fn ai_classify_file(name: String, extension: String, size: u64) -> AppResult<Option<String>> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -589,6 +755,14 @@ pub fn run() {
             get_auto_snapshot,
             find_large_files,
             move_duplicates_to_review,
+            find_empty_dirs,
+            delete_empty_dirs,
+            find_stale_files,
+            workspace_stats,
+            trash_files,
+            list_review_items,
+            restore_review_item,
+            delete_review_item,
             ai_classify_file,
             ai_classify_batch,
             ai_test_connection,

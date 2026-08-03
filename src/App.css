@@ -444,3 +444,50 @@ select {
   margin: 0;
   word-break: break-all;
 }
+
+/* ── Maintenance panel ──────────────────────────────────────── */
+
+.stat-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+
+.stat-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 12px 8px;
+  background: color-mix(in srgb, var(--panel) 50%, white);
+  border-radius: 12px;
+}
+
+.stat-card strong {
+  font-size: 1.25rem;
+  color: var(--accent);
+}
+
+.stat-card span {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+input.num-input {
+  width: 72px;
+}
+
+.muted-cell {
+  font-size: 0.85rem;
+  max-width: 380px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.setting-group h3 {
+  margin: 0;
+  font-size: 1.05rem;
+  color: var(--accent);
+}

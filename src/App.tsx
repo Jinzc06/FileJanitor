@@ -22,6 +22,7 @@ import FilePanel from "./components/FilePanel";
 import OrganizePanel from "./components/OrganizePanel";
 import VersionsPanel from "./components/VersionsPanel";
 import GitPanel from "./components/GitPanel";
+import MaintenancePanel from "./components/MaintenancePanel";
 import SettingsPanel from "./components/SettingsPanel";
 import StatusBar from "./components/StatusBar";
 
@@ -525,6 +526,16 @@ function App() {
             onCommit={doCommit}
             onToggleCommitFile={toggleCommitFile}
             onToggleAllCommitFiles={toggleAllCommitFiles}
+          />
+        )}
+
+        {tab === "maintain" && (
+          <MaintenancePanel
+            activeId={activeId}
+            activeName={active?.name ?? null}
+            busy={busy}
+            onNotify={setStatus}
+            onRefreshFiles={() => refreshFiles()}
           />
         )}
 
