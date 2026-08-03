@@ -1,7 +1,8 @@
 interface StatusBarProps {
   status: string;
+  busy: string | null;
 }
 
-export default function StatusBar({ status }: StatusBarProps) {
-  return <footer className="status">{status}</footer>;
+export default function StatusBar({ status, busy }: StatusBarProps) {
+  return <footer className="status">{busy ?? status}</footer>;
 }

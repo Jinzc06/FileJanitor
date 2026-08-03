@@ -42,7 +42,15 @@ export type GitStatus = {
 export type AiProviderConfig =
   | { type: "off" }
   | { type: "heuristic" }
-  | { type: "llm"; endpoint: string; api_key: string; model: string };
+  | { type: "llm"; endpoint: string; api_key: string; model: string; key_stored?: boolean };
+
+export type UndoEntry = {
+  id: string;
+  kind: string;
+  workspace_id: string | null;
+  created_at: string;
+  moves: { from: string; to: string }[];
+};
 
 export type LargeFileEntry = {
   path: string;

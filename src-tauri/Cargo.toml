@@ -1,6 +1,6 @@
 [package]
 name = "filejanitor"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local-first file organization and hybrid versioning for campus life"
 authors = ["FileJanitor Team"]
 edition = "2021"
@@ -26,6 +26,7 @@ walkdir = "2.5.0"
 thiserror = "2.0.19"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["full"] }
+keyring = "3"
 
 [dev-dependencies]
 tempfile = "3"

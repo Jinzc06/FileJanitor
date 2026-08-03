@@ -4,24 +4,32 @@ interface GitPanelProps {
   gitPath: string;
   gitStatus: GitStatus | null;
   commitMsg: string;
+  commitFiles: Set<string>;
   diffContent: string;
+  busy: string | null;
   onGitPathChange: (p: string) => void;
   onLoadStatus: () => void;
   onLoadDiff: (file: string) => void;
   onCommitMsgChange: (msg: string) => void;
   onCommit: () => void;
+  onToggleCommitFile: (path: string) => void;
+  onToggleAllCommitFiles: () => void;
 }
 
 export default function GitPanel({
   gitPath,
   gitStatus: st,
   commitMsg,
+  commitFiles,
   diffContent,
+  busy,
   onGitPathChange,
   onLoadStatus,
   onLoadDiff,
   onCommitMsgChange,
   onCommit,
+  onToggleCommitFile,
+  onToggleAllCommitFiles,
 }: GitPanelProps) {
   return (
     <section className="panel">
@@ -32,7 +40,9 @@ export default function GitPanel({
           value={gitPath}
           onChange={(e) => onGitPathChange(e.target.value)}
         />
-        <button onClick={onLoadStatus}>读取状态</button>
+        <button onClick={onLoadStatus} disabled={!!busy}>
+          读取状态
+        </button>
       </div>
 
       {st && (
@@ -43,14 +53,25 @@ export default function GitPanel({
 
           {st.changed_files.length > 0 && (
             <div className="file-chips">
+              <button
+                className="chip"
+                onClick={onToggleAllCommitFiles}
+                title="全选 / 全不选"
+              >
+                {commitFiles.size === st.changed_files.length ? "全不选" : "全选"}
+              </button>
               {st.changed_files.map((f) => (
-                <button
-                  key={f}
-                  className="chip"
-                  onClick={() => onLoadDiff(f)}
-                >
-                  {f}
-                </button>
+                <span key={f} className="chip-wrap">
+                  <input
+                    type="checkbox"
+                    checked={commitFiles.has(f)}
+                    onChange={() => onToggleCommitFile(f)}
+                    title="勾选后加入本次提交"
+                  />
+                  <button className="chip" onClick={() => onLoadDiff(f)}>
+                    {f}
+                  </button>
+                </span>
               ))}
             </div>
           )}
@@ -69,7 +90,9 @@ export default function GitPanel({
               rows={3}
             />
           </label>
-          <button onClick={onCommit}>本地 Commit</button>
+          <button onClick={onCommit} disabled={!!busy}>
+            提交勾选文件（{commitFiles.size}）
+          </button>
         </>
       )}
     </section>

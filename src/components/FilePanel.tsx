@@ -8,8 +8,11 @@ interface FilePanelProps {
   selectedFiles: Set<string>;
   duplicates: string[][];
   largeFiles: LargeFileEntry[];
+  busy: string | null;
+  hasMore: boolean;
   onQueryChange: (q: string) => void;
   onRefresh: () => void;
+  onLoadMore: () => void;
   onToggleSelect: (path: string) => void;
   onSnapshotSelected: () => void;
   onClassifySelected: () => void;
@@ -25,8 +28,11 @@ export default function FilePanel({
   selectedFiles,
   duplicates,
   largeFiles,
+  busy,
+  hasMore,
   onQueryChange,
   onRefresh,
+  onLoadMore,
   onToggleSelect,
   onSnapshotSelected,
   onClassifySelected,
@@ -42,11 +48,21 @@ export default function FilePanel({
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
         />
-        <button onClick={onRefresh}>刷新</button>
-        <button onClick={onSnapshotSelected}>快照所选</button>
-        <button onClick={onClassifySelected}>AI 分类</button>
-        <button onClick={onScanDuplicates}>查重</button>
-        <button onClick={onScanLargeFiles}>大文件</button>
+        <button onClick={onRefresh} disabled={!!busy}>
+          刷新
+        </button>
+        <button onClick={onSnapshotSelected} disabled={!!busy}>
+          快照所选
+        </button>
+        <button onClick={onClassifySelected} disabled={!!busy}>
+          AI 分类
+        </button>
+        <button onClick={onScanDuplicates} disabled={!!busy}>
+          查重
+        </button>
+        <button onClick={onScanLargeFiles} disabled={!!busy}>
+          大文件
+        </button>
       </div>
       {!activeName && <p className="empty">先选择一个工作区</p>}
       <div className="table-wrap">
@@ -82,6 +98,17 @@ export default function FilePanel({
           </tbody>
         </table>
       </div>
+      <div className="row inline count-row">
+        <span className="meta">
+          已显示 {files.length} 项
+          {hasMore ? "（还有更多）" : ""}
+        </span>
+        {hasMore && (
+          <button className="small" onClick={onLoadMore} disabled={!!busy}>
+            {busy ? "加载中…" : "加载更多"}
+          </button>
+        )}
+      </div>
 
       {duplicates.length > 0 && (
         <div className="dupes">
@@ -89,10 +116,7 @@ export default function FilePanel({
           {duplicates.slice(0, 10).map((g, i) => (
             <div key={i} className="dupe-group">
               <pre>{g.join("\n")}</pre>
-              <button
-                className="small"
-                onClick={() => onMoveToReview(g)}
-              >
+              <button className="small" onClick={() => onMoveToReview(g)}>
                 移到复核区
               </button>
             </div>

@@ -4,6 +4,7 @@ interface WorkspacePanelProps {
   workspaces: Workspace[];
   activeId: string;
   dataDir: string;
+  busy: string | null;
   onSetActive: (id: string) => void;
   onAdd: () => void;
   onRemove: (id: string) => void;
@@ -14,6 +15,7 @@ export default function WorkspacePanel({
   workspaces,
   activeId,
   dataDir,
+  busy,
   onSetActive,
   onAdd,
   onRemove,
@@ -23,7 +25,9 @@ export default function WorkspacePanel({
     <section className="panel">
       <div className="row">
         <button onClick={onAdd}>添加本机文件夹</button>
-        <button onClick={onUndoOrganize}>撤销上次整理</button>
+        <button onClick={onUndoOrganize} disabled={!activeId || !!busy}>
+          撤销上次操作
+        </button>
       </div>
       <ul className="list">
         {workspaces.map((w) => (

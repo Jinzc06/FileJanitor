@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import "./App.css";
@@ -12,6 +12,7 @@ import type {
   Tab,
   AppInfo,
   LargeFileEntry,
+  UndoEntry,
 } from "./types";
 
 import Header from "./components/Header";
@@ -23,6 +24,8 @@ import VersionsPanel from "./components/VersionsPanel";
 import GitPanel from "./components/GitPanel";
 import SettingsPanel from "./components/SettingsPanel";
 import StatusBar from "./components/StatusBar";
+
+const PAGE_SIZE = 500;
 
 function App() {
   const [tab, setTab] = useState<Tab>("workspaces");
@@ -36,18 +39,34 @@ function App() {
   const [gitPath, setGitPath] = useState("");
   const [gitStatus, setGitStatus] = useState<GitStatus | null>(null);
   const [commitMsg, setCommitMsg] = useState("");
+  const [commitFiles, setCommitFiles] = useState<Set<string>>(new Set());
   const [diffContent, setDiffContent] = useState("");
   const [aiEnabled, setAiEnabled] = useState(false);
   const [autoSnapshot, setAutoSnapshot] = useState(true);
   const [status, setStatus] = useState("Ready");
+  const [busy, setBusy] = useState<string | null>(null);
   const [duplicates, setDuplicates] = useState<string[][]>([]);
   const [largeFiles, setLargeFiles] = useState<LargeFileEntry[]>([]);
+  const [hasMore, setHasMore] = useState(false);
   const [dataDir, setDataDir] = useState("");
+  const fileOffsetRef = useRef(0);
 
   const active = useMemo(
     () => workspaces.find((w) => w.id === activeId) ?? null,
     [workspaces, activeId],
   );
+
+  /** Run an async op with a busy indicator; errors land in the status bar. */
+  async function run(label: string, fn: () => Promise<void>) {
+    setBusy(label);
+    try {
+      await fn();
+    } catch (e) {
+      setStatus(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   const refreshWorkspaces = useCallback(async () => {
     const list = await invoke<Workspace[]>("list_workspaces");
@@ -58,18 +77,27 @@ function App() {
     }
   }, [activeId]);
 
-  const refreshFiles = useCallback(async () => {
-    if (!activeId) {
-      setFiles([]);
-      return;
-    }
-    const list = await invoke<FileEntry[]>("list_files", {
-      workspaceId: activeId,
-      query: query || null,
-      max: 2000,
-    });
-    setFiles(list);
-  }, [activeId, query]);
+  const refreshFiles = useCallback(
+    async (append = false) => {
+      if (!activeId) {
+        setFiles([]);
+        setHasMore(false);
+        fileOffsetRef.current = 0;
+        return;
+      }
+      const offset = append ? fileOffsetRef.current : 0;
+      const list = await invoke<FileEntry[]>("list_files", {
+        workspaceId: activeId,
+        query: query || null,
+        max: PAGE_SIZE,
+        offset,
+      });
+      setFiles((prev) => (append ? [...prev, ...list] : list));
+      fileOffsetRef.current = offset + list.length;
+      setHasMore(list.length === PAGE_SIZE);
+    },
+    [activeId, query],
+  );
 
   const refreshSnapshots = useCallback(async () => {
     const list = await invoke<SnapshotMeta[]>("list_snapshots");
@@ -138,7 +166,7 @@ function App() {
 
   async function previewOrganize() {
     if (!activeId) return;
-    try {
+    await run("正在预览整理…", async () => {
       const p = await invoke<OrganizePlan>("preview_organize", {
         workspaceId: activeId,
         rules: null,
@@ -146,9 +174,7 @@ function App() {
       setPlan(p);
       setStatus(`Preview: ${p.items.length} moves`);
       setTab("organize");
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   async function applyOrganize() {
@@ -158,63 +184,65 @@ function App() {
       { title: "执行整理", kind: "warning" },
     );
     if (!ok) return;
-    try {
+    await run("正在执行整理…", async () => {
       await invoke("apply_organize", { workspaceId: activeId, plan });
       setStatus("Organize applied (undo available)");
       setPlan(null);
       await refreshFiles();
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   async function undoOrganize() {
-    try {
-      await invoke("undo_last_organize");
-      setStatus("Undo successful");
+    if (!activeId) return;
+    const ok = await confirm("撤销当前工作区最近一次整理或复核移动？", {
+      title: "撤销操作",
+      kind: "warning",
+    });
+    if (!ok) return;
+    await run("正在撤销…", async () => {
+      const entry = await invoke<UndoEntry>("undo_last_organize", {
+        workspaceId: activeId,
+      });
+      setStatus(
+        `已撤销 ${entry.kind === "review" ? "复核移动" : "整理"}（${entry.moves.length} 项）`,
+      );
       await refreshFiles();
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   // ── Files ───────────────────────────────────────────────────
 
   async function scanDuplicates() {
     if (!activeId) return;
-    try {
+    await run("查重中…", async () => {
       const groups = await invoke<string[][]>("find_duplicates", {
         workspaceId: activeId,
       });
       setDuplicates(groups);
       setStatus(`Found ${groups.length} duplicate groups`);
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   async function scanLargeFiles() {
     if (!activeId) return;
-    try {
+    await run("扫描大文件…", async () => {
       const entries = await invoke<LargeFileEntry[]>("find_large_files", {
         workspaceId: activeId,
         topN: 20,
       });
       setLargeFiles(entries);
       setStatus(`Found ${entries.length} large files`);
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   async function moveToReview(group: string[]) {
     if (!activeId) return;
     const ok = await confirm(
-      `把组内 ${group.length} 个重复文件中的 ${group.length - 1} 个移动到 _DuplicatesReview/ 文件夹？\n\n只移动文件，不会删除。`,
+      `把组内 ${group.length} 个重复文件中的 ${group.length - 1} 个移动到 _DuplicatesReview/ 文件夹？\n\n只移动文件，不会删除；可在「工作区」页撤销。`,
       { title: "移到复核区", kind: "warning" },
     );
     if (!ok) return;
-    try {
+    await run("移入复核区…", async () => {
       const msg = await invoke<string>("move_duplicates_to_review", {
         workspaceId: activeId,
         duplicateGroup: group,
@@ -223,9 +251,11 @@ function App() {
       await refreshFiles();
       // Re-scan duplicates after moving
       await scanDuplicates();
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
+  }
+
+  async function loadMoreFiles() {
+    await run("加载更多…", () => refreshFiles(true));
   }
 
   function toggleSelect(path: string) {
@@ -247,7 +277,7 @@ function App() {
       setStatus("Select files first (non-Git files only by default)");
       return;
     }
-    try {
+    await run("创建快照…", async () => {
       const snap = await invoke<SnapshotMeta>("create_snapshot", {
         paths,
         label: `manual-${new Date().toISOString().slice(0, 19)}`,
@@ -256,9 +286,7 @@ function App() {
       setSelectedFiles(new Set());
       await refreshSnapshots();
       setTab("versions");
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   async function restoreSnap(id: string) {
@@ -269,13 +297,11 @@ function App() {
       { title: "回滚快照", kind: "warning" },
     );
     if (!ok) return;
-    try {
+    await run("回滚快照…", async () => {
       const n = await invoke<number>("restore_snapshot", { id });
       setStatus(`Restored ${n} files`);
       await refreshFiles();
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   async function deleteSnap(id: string) {
@@ -286,13 +312,11 @@ function App() {
       { title: "删除快照", kind: "warning" },
     );
     if (!ok) return;
-    try {
+    await run("删除快照…", async () => {
       await invoke("delete_snapshot", { id });
       setStatus("Snapshot deleted");
       await refreshSnapshots();
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   // ── Git ─────────────────────────────────────────────────────
@@ -303,41 +327,59 @@ function App() {
       setStatus("Set a path inside a Git repo");
       return;
     }
-    try {
+    await run("读取 Git 状态…", async () => {
       const st = await invoke<GitStatus>("git_status", { path });
       setGitStatus(st);
       setCommitMsg(st.suggested_message);
+      setCommitFiles(new Set(st.changed_files));
       setDiffContent("");
       setStatus(`Git: ${st.branch} · ${st.changed_files.length} changes`);
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   async function loadDiff(file: string) {
     const path = gitPath || active?.path;
     if (!path) return;
-    try {
+    await run("读取 diff…", async () => {
       const diff = await invoke<string>("git_diff", { path, file });
       setDiffContent(diff);
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   async function doCommit() {
     if (!gitStatus) return;
-    try {
+    if (commitFiles.size === 0) {
+      setStatus("先勾选要提交的文件（或点「全选」）");
+      return;
+    }
+    await run("提交中…", async () => {
       const hash = await invoke<string>("git_commit", {
         path: gitStatus.root,
         message: commitMsg,
+        files: [...commitFiles],
       });
       setStatus(`Committed ${hash}`);
       setDiffContent("");
+      setCommitFiles(new Set());
       await loadGit();
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
+  }
+
+  function toggleCommitFile(path: string) {
+    setCommitFiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }
+
+  function toggleAllCommitFiles() {
+    setCommitFiles((prev) =>
+      prev.size === (gitStatus?.changed_files.length ?? 0)
+        ? new Set<string>()
+        : new Set(gitStatus?.changed_files ?? []),
+    );
   }
 
   // ── AI ──────────────────────────────────────────────────────
@@ -350,7 +392,7 @@ function App() {
       setStatus("先勾选一个文件，再点 AI 分类");
       return;
     }
-    try {
+    await run("AI 分类中…", async () => {
       const cat = await invoke<string | null>("ai_classify_file", {
         name: file.name,
         extension: file.extension,
@@ -361,9 +403,7 @@ function App() {
           ? `AI 分类建议：${file.relative_path} → ${cat}`
           : `AI 未识别：${file.relative_path}`,
       );
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
 
   async function toggleAi(next: boolean) {
@@ -403,6 +443,7 @@ function App() {
             workspaces={workspaces}
             activeId={activeId}
             dataDir={dataDir}
+            busy={busy}
             onSetActive={setActiveId}
             onAdd={addWorkspace}
             onRemove={removeWorkspace}
@@ -418,8 +459,11 @@ function App() {
             selectedFiles={selectedFiles}
             duplicates={duplicates}
             largeFiles={largeFiles}
+            busy={busy}
+            hasMore={hasMore}
             onQueryChange={setQuery}
-            onRefresh={refreshFiles}
+            onRefresh={() => refreshFiles()}
+            onLoadMore={loadMoreFiles}
             onToggleSelect={toggleSelect}
             onSnapshotSelected={makeSnapshot}
             onClassifySelected={classifySelected}
@@ -434,6 +478,7 @@ function App() {
             plan={plan}
             aiEnabled={aiEnabled}
             activeName={active?.name ?? null}
+            busy={busy}
             onPreview={previewOrganize}
             onApply={applyOrganize}
           />
@@ -454,12 +499,16 @@ function App() {
             gitPath={gitPath}
             gitStatus={gitStatus}
             commitMsg={commitMsg}
+            commitFiles={commitFiles}
             diffContent={diffContent}
+            busy={busy}
             onGitPathChange={setGitPath}
             onLoadStatus={loadGit}
             onLoadDiff={loadDiff}
             onCommitMsgChange={setCommitMsg}
             onCommit={doCommit}
+            onToggleCommitFile={toggleCommitFile}
+            onToggleAllCommitFiles={toggleAllCommitFiles}
           />
         )}
 
@@ -470,11 +519,12 @@ function App() {
             dataDir={dataDir}
             onAiEnabledChange={toggleAi}
             onAutoSnapshotChange={toggleAutoSnapshot}
+            onNotify={setStatus}
           />
         )}
       </main>
 
-      <StatusBar status={status} />
+      <StatusBar status={status} busy={busy} />
     </div>
   );
 }

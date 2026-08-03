@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+const KEYCHAIN_SERVICE: &str = "com.ustc.filejanitor";
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("{0}")]
@@ -70,6 +72,8 @@ pub struct UndoLog {
 pub struct UndoEntry {
     pub id: String,
     pub kind: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     pub created_at: String,
     pub moves: Vec<MoveRecord>,
 }
@@ -157,6 +161,41 @@ pub fn ensure_inside_workspace(path: &Path, workspaces: &[Workspace]) -> AppResu
     Err(AppError::Message(
         "Path is outside registered workspaces".into(),
     ))
+}
+
+/// Move a file, falling back to copy+remove when the rename crosses
+/// filesystem boundaries (EXDEV) so cross-volume moves still work.
+pub fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(18) => {
+            fs::copy(from, to)?;
+            fs::remove_file(from)?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// ── System keychain (API key storage) ───────────────────────────
+//
+// The LLM API key is stored in the OS keychain when available; if the
+// keychain is unavailable we fall back to keeping the key in config.json.
+
+pub fn keychain_set(account: &str, value: &str) -> Result<(), String> {
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| e.to_string())?;
+    entry.set_password(value).map_err(|e| e.to_string())
+}
+
+pub fn keychain_get(account: &str) -> Option<String> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, account)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+}
+
+pub fn keychain_delete(account: &str) -> Result<(), String> {
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| e.to_string())?;
+    entry.delete_credential().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

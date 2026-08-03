@@ -1,4 +1,5 @@
 mod ai;
+mod categories;
 mod config;
 mod git_bridge;
 mod indexer;
@@ -90,6 +91,7 @@ async fn list_files(
     workspace_id: String,
     query: Option<String>,
     max: Option<usize>,
+    offset: Option<usize>,
 ) -> AppResult<Vec<indexer::FileEntry>> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config()?;
@@ -98,7 +100,7 @@ async fn list_files(
             .iter()
             .find(|w| w.id == workspace_id)
             .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
-        indexer::list_files(ws, query.as_deref(), max.unwrap_or(2000))
+        indexer::list_files(ws, query.as_deref(), max.unwrap_or(2000), offset.unwrap_or(0))
     })
     .await
     .map_err(|e| config::AppError::Message(format!("list_files task failed: {e}")))?
@@ -113,7 +115,7 @@ async fn find_duplicates(workspace_id: String) -> AppResult<Vec<Vec<String>>> {
             .iter()
             .find(|w| w.id == workspace_id)
             .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
-        let files = indexer::list_files(ws, None, 5000)?;
+        let files = indexer::list_files(ws, None, 5000, 0)?;
         Ok(indexer::find_duplicates(&files))
     })
     .await
@@ -148,7 +150,7 @@ async fn preview_organize(
 async fn apply_organize(workspace_id: String, plan: OrganizePlan) -> AppResult<UndoEntry> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config()?;
-        let _ws = cfg
+        let ws = cfg
             .workspaces
             .iter()
             .find(|w| w.id == workspace_id)
@@ -168,6 +170,7 @@ async fn apply_organize(workspace_id: String, plan: OrganizePlan) -> AppResult<U
         let entry = UndoEntry {
             id: Uuid::new_v4().to_string(),
             kind: "organize".into(),
+            workspace_id: Some(ws.id.clone()),
             created_at: Utc::now().to_rfc3339(),
             moves,
         };
@@ -184,16 +187,30 @@ async fn apply_organize(workspace_id: String, plan: OrganizePlan) -> AppResult<U
     .map_err(|e| config::AppError::Message(format!("apply_organize task failed: {e}")))?
 }
 
+/// Undo the most recent recorded operation for `workspace_id` (or the most
+/// recent one overall when no workspace is given). Paths are re-validated
+/// against registered workspaces before anything is moved.
 #[tauri::command]
-fn undo_last_organize() -> AppResult<String> {
+fn undo_last_organize(workspace_id: Option<String>) -> AppResult<UndoEntry> {
+    let cfg = load_config()?;
     let mut log = load_undo()?;
-    let entry = log
+    let idx = log
         .entries
-        .pop()
-        .ok_or_else(|| config::AppError::Message("Nothing to undo".into()))?;
+        .iter()
+        .rposition(|e| match &workspace_id {
+            Some(id) => e.workspace_id.as_deref() == Some(id.as_str()),
+            None => true,
+        })
+        .ok_or_else(|| config::AppError::Message("没有可撤销的操作".into()))?;
+    let entry = log.entries.remove(idx);
+
+    for m in &entry.moves {
+        ensure_inside_workspace(PathBuf::from(&m.to).as_path(), &cfg.workspaces)?;
+        ensure_inside_workspace(PathBuf::from(&m.from).as_path(), &cfg.workspaces)?;
+    }
     rules::undo_moves(&entry.moves)?;
     save_undo(&log)?;
-    Ok(entry.id)
+    Ok(entry)
 }
 
 #[tauri::command]
@@ -216,9 +233,12 @@ fn list_snapshots() -> AppResult<Vec<snapshot::SnapshotMeta>> {
 
 #[tauri::command]
 async fn restore_snapshot(id: String) -> AppResult<usize> {
-    tauri::async_runtime::spawn_blocking(move || snapshot::restore_snapshot(&id))
-        .await
-        .map_err(|e| config::AppError::Message(format!("restore_snapshot task failed: {e}")))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config()?;
+        snapshot::restore_snapshot(&id, &cfg.workspaces)
+    })
+    .await
+    .map_err(|e| config::AppError::Message(format!("restore_snapshot task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -235,16 +255,18 @@ fn git_status(path: String) -> AppResult<git_bridge::GitStatus> {
     if cfg.ai_enabled {
         let provider = ai::create_provider(&cfg.ai_provider);
         if !status.changed_files.is_empty() {
-            status.suggested_message =
-                provider.suggest_commit_message(&status.branch, &status.changed_files);
+            let suggestion = provider.suggest_commit_message(&status.branch, &status.changed_files);
+            if !suggestion.trim().is_empty() {
+                status.suggested_message = suggestion;
+            }
         }
     }
     Ok(status)
 }
 
 #[tauri::command]
-fn git_commit(path: String, message: String) -> AppResult<String> {
-    git_bridge::git_commit(PathBuf::from(path).as_path(), &message)
+fn git_commit(path: String, message: String, files: Option<Vec<String>>) -> AppResult<String> {
+    git_bridge::git_commit(PathBuf::from(path).as_path(), &message, files.as_deref())
 }
 
 #[tauri::command]
@@ -260,9 +282,54 @@ fn get_ai_config() -> AppResult<AiProviderConfig> {
 }
 
 #[tauri::command]
-fn set_ai_config(config: AiProviderConfig) -> AppResult<()> {
+fn set_ai_config(config: AiProviderConfig) -> AppResult<AiProviderConfig> {
     let mut cfg = load_config()?;
-    cfg.ai_provider = config;
+    let mut config = config;
+    if let AiProviderConfig::Llm {
+        api_key,
+        key_stored,
+        ..
+    } = &mut config
+    {
+        if !api_key.is_empty() {
+            // Store the key in the OS keychain; fall back to config.json
+            // when the keychain is unavailable (headless CI, etc).
+            match config::keychain_set("llm_api_key", api_key) {
+                Ok(()) => {
+                    *key_stored = true;
+                    api_key.clear();
+                }
+                Err(e) => {
+                    *key_stored = false;
+                    eprintln!(
+                        "[filejanitor] keychain unavailable ({e}); keeping key in config"
+                    );
+                }
+            }
+        } else if config::keychain_get("llm_api_key").is_some() {
+            // Empty key but a keychain entry exists — keep using it even if
+            // the client omitted the flag.
+            *key_stored = true;
+        }
+    }
+    cfg.ai_provider = config.clone();
+    save_config(&cfg)?;
+    Ok(config)
+}
+
+#[tauri::command]
+fn clear_llm_key() -> AppResult<()> {
+    let mut cfg = load_config()?;
+    if let AiProviderConfig::Llm {
+        api_key,
+        key_stored,
+        ..
+    } = &mut cfg.ai_provider
+    {
+        let _ = config::keychain_delete("llm_api_key");
+        *key_stored = false;
+        api_key.clear();
+    }
     save_config(&cfg)
 }
 
@@ -321,8 +388,27 @@ async fn move_duplicates_to_review(
             .iter()
             .find(|w| w.id == workspace_id)
             .ok_or_else(|| config::AppError::Message("Workspace not found".into()))?;
-        let moved = indexer::move_to_review(&ws.path, &duplicate_group)?;
-        Ok(format!("Moved {} files to _DuplicatesReview", moved))
+        let moves = indexer::move_to_review(&ws.path, &duplicate_group)?;
+        let moved = moves.len();
+
+        // Record in the undo log so "撤销上次操作" can restore them.
+        if !moves.is_empty() {
+            let entry = UndoEntry {
+                id: Uuid::new_v4().to_string(),
+                kind: "review".into(),
+                workspace_id: Some(ws.id.clone()),
+                created_at: Utc::now().to_rfc3339(),
+                moves,
+            };
+            let mut log = load_undo()?;
+            log.entries.push(entry);
+            if log.entries.len() > 50 {
+                let skip = log.entries.len() - 50;
+                log.entries = log.entries.split_off(skip);
+            }
+            save_undo(&log)?;
+        }
+        Ok(format!("Moved {moved} files to _DuplicatesReview"))
     })
     .await
     .map_err(|e| config::AppError::Message(format!("move_duplicates task failed: {e}")))?
@@ -369,6 +455,7 @@ pub fn run() {
             set_ai_enabled,
             get_ai_config,
             set_ai_config,
+            clear_llm_key,
             set_auto_snapshot,
             get_auto_snapshot,
             find_large_files,

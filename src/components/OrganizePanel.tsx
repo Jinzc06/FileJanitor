@@ -4,6 +4,7 @@ interface OrganizePanelProps {
   plan: OrganizePlan | null;
   aiEnabled: boolean;
   activeName: string | null;
+  busy: string | null;
   onPreview: () => void;
   onApply: () => void;
 }
@@ -12,16 +13,17 @@ export default function OrganizePanel({
   plan,
   aiEnabled,
   activeName,
+  busy,
   onPreview,
   onApply,
 }: OrganizePanelProps) {
   return (
     <section className="panel">
       <div className="row">
-        <button onClick={onPreview} disabled={!activeName}>
-          预览默认规则整理
+        <button onClick={onPreview} disabled={!activeName || !!busy}>
+          {busy ? "处理中…" : "预览默认规则整理"}
         </button>
-        <button onClick={onApply} disabled={!plan?.items.length}>
+        <button onClick={onApply} disabled={!plan?.items.length || !!busy}>
           确认执行
         </button>
       </div>

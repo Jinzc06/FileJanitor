@@ -12,6 +12,9 @@ pub enum AiProviderConfig {
         endpoint: String,
         api_key: String,
         model: String,
+        /// True when the key lives in the OS keychain instead of config.json.
+        #[serde(default)]
+        key_stored: bool,
     },
 }
 
@@ -87,70 +90,11 @@ impl AiProvider for HeuristicProvider {
     }
 
     fn classify_file(&self, file_name: &str, extension: &str, size: u64) -> Option<String> {
-        let name_lower = file_name.to_lowercase();
-        let ext_lower = extension.to_lowercase();
-
-        // Map extension to category (extended from rules.rs)
-        match ext_lower.as_str() {
-            // Documents
-            "pdf" => Some("Docs/PDF".into()),
-            "doc" | "docx" => Some("Docs/Word".into()),
-            "xls" | "xlsx" | "csv" => Some("Docs/Sheets".into()),
-            "ppt" | "pptx" => Some("Docs/Slides".into()),
-            "md" | "txt" | "rst" => Some("Docs/Text".into()),
-            "tex" | "bib" => Some("Docs/Latex".into()),
-
-            // Code
-            "py" => Some("Code/Python".into()),
-            "rs" => Some("Code/Rust".into()),
-            "ts" | "tsx" => Some("Code/TypeScript".into()),
-            "js" | "jsx" => Some("Code/JavaScript".into()),
-            "c" | "h" => Some("Code/C".into()),
-            "cpp" | "hpp" | "cc" | "cxx" => Some("Code/Cpp".into()),
-            "java" => Some("Code/Java".into()),
-            "go" => Some("Code/Go".into()),
-            "ipynb" => Some("Code/Notebooks".into()),
-            "sh" | "bash" | "zsh" => Some("Code/Scripts".into()),
-            "sql" => Some("Code/SQL".into()),
-            "html" | "htm" => Some("Code/Web".into()),
-            "css" | "scss" | "less" => Some("Code/Styles".into()),
-            "json" | "yaml" | "yml" | "toml" | "xml" => Some("Code/Config".into()),
-
-            // Media
-            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" => Some("Media/Images".into()),
-            "mp4" | "mov" | "avi" | "mkv" | "webm" => Some("Media/Videos".into()),
-            "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" => Some("Media/Audio".into()),
-
-            // Archives
-            "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" => Some("Archives".into()),
-
-            // Data
-            "log" => Some("Data/Logs".into()),
-            "pkl" | "pickle" | "pt" | "onnx" | "bin" => Some("Data/Models".into()),
-            "npy" | "npz" | "h5" | "hdf5" => Some("Data/Numeric".into()),
-
-            _ => None,
-        }
-        // Override by name patterns when extension is unknown
-        .or_else(|| {
-            if name_lower.contains("readme") || name_lower.contains("changelog") {
-                Some("Docs/Text".into())
-            } else if name_lower.starts_with("makefile") || name_lower.starts_with("dockerfile") {
-                Some("Code/Config".into())
-            } else if name_lower.contains("license") {
-                Some("Docs/Text".into())
-            } else {
-                None
-            }
-        })
-        // Large files hint — mark for archive suggestion regardless of type
-        .map(|cat| {
-            if size > 100 * 1024 * 1024 {
-                // > 100 MB
-                format!("{}/_large", cat)
-            } else {
-                cat
-            }
+        let cat = crate::categories::category_for(extension, file_name)?;
+        Some(if size > 100 * 1024 * 1024 {
+            format!("{cat}/_large")
+        } else {
+            cat.to_string()
         })
     }
 }
@@ -258,12 +202,82 @@ impl LlmProvider {
 
 pub fn create_provider(config: &AiProviderConfig) -> Box<dyn AiProvider> {
     match config {
-        AiProviderConfig::Off => Box::new(HeuristicProvider), // Off = use heuristic silently
+        AiProviderConfig::Off => Box::new(NoopProvider), // user asked for no AI
         AiProviderConfig::Heuristic => Box::new(HeuristicProvider),
         AiProviderConfig::Llm {
             endpoint,
             api_key,
             model,
-        } => Box::new(LlmProvider::new(endpoint.clone(), api_key.clone(), model.clone())),
+            key_stored,
+        } => {
+            let key = if *key_stored && api_key.is_empty() {
+                // Key lives in the OS keychain
+                crate::config::keychain_get("llm_api_key").unwrap_or_default()
+            } else {
+                api_key.clone()
+            };
+            Box::new(LlmProvider::new(endpoint.clone(), key, model.clone()))
+        }
+    }
+}
+
+/// Provider that does nothing — used when the user explicitly picks "off".
+struct NoopProvider;
+
+impl AiProvider for NoopProvider {
+    fn name(&self) -> &str {
+        "Off"
+    }
+
+    fn suggest_commit_message(&self, _branch: &str, _changed_files: &[String]) -> String {
+        String::new()
+    }
+
+    fn classify_file(&self, _file_name: &str, _extension: &str, _size: u64) -> Option<String> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_heuristic_classify_matches_categories() {
+        let p = HeuristicProvider;
+        assert_eq!(p.classify_file("a.pdf", "pdf", 10), Some("Docs/PDF".into()));
+        assert_eq!(p.classify_file("a.csv", "csv", 10), Some("Docs/Sheets".into()));
+        assert_eq!(
+            p.classify_file("main.py", "py", 10),
+            Some("Code/Python".into())
+        );
+        assert_eq!(p.classify_file("x.zzz", "zzz", 10), None);
+        assert_eq!(p.classify_file("README", "", 10), Some("Docs/Text".into()));
+    }
+
+    #[test]
+    fn test_heuristic_large_file_hint() {
+        let p = HeuristicProvider;
+        let huge = 100 * 1024 * 1024 + 1;
+        assert_eq!(
+            p.classify_file("a.pdf", "pdf", huge),
+            Some("Docs/PDF/_large".into())
+        );
+    }
+
+    #[test]
+    fn test_off_provider_does_nothing() {
+        let p = create_provider(&AiProviderConfig::Off);
+        assert_eq!(p.name(), "Off");
+        assert_eq!(p.suggest_commit_message("main", &["a.rs".into()]), "");
+        assert_eq!(p.classify_file("a.pdf", "pdf", 10), None);
+    }
+
+    #[test]
+    fn test_heuristic_commit_message_nonempty() {
+        let p = HeuristicProvider;
+        let msg = p.suggest_commit_message("main", &["src/a.rs".into()]);
+        assert!(msg.contains("rust"), "msg should scope by extension: {msg}");
+        assert!(!msg.is_empty());
     }
 }

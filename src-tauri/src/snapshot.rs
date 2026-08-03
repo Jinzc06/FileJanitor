@@ -1,4 +1,4 @@
-use crate::config::{data_dir, AppError, AppResult};
+use crate::config::{data_dir, ensure_inside_workspace, AppError, AppResult, Workspace};
 use crate::indexer::{file_hash, find_git_root};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,6 @@ pub struct SnapshotMeta {
     pub id: String,
     pub label: String,
     pub created_at: String,
-    pub root_hint: String,
     pub files: Vec<SnapshotFile>,
 }
 
@@ -116,10 +115,6 @@ pub fn create_snapshot(paths: &[String], label: &str) -> AppResult<SnapshotMeta>
             label.to_string()
         },
         created_at: Utc::now().to_rfc3339(),
-        root_hint: files
-            .first()
-            .map(|f| f.original_path.clone())
-            .unwrap_or_default(),
         files,
     };
 
@@ -132,7 +127,10 @@ pub fn create_snapshot(paths: &[String], label: &str) -> AppResult<SnapshotMeta>
     Ok(meta)
 }
 
-pub fn restore_snapshot(id: &str) -> AppResult<usize> {
+/// Validate everything up front (every destination still inside a registered
+/// workspace, every stored copy present), then restore. Backups get numbered
+/// names so repeated restores never overwrite each other.
+pub fn restore_snapshot(id: &str, workspaces: &[Workspace]) -> AppResult<usize> {
     let index = load_index()?;
     let meta = index
         .iter()
@@ -140,6 +138,17 @@ pub fn restore_snapshot(id: &str) -> AppResult<usize> {
         .ok_or_else(|| AppError::Message("Snapshot not found".into()))?;
 
     let snap_dir = data_dir()?.join("snapshots").join(id);
+
+    for f in &meta.files {
+        ensure_inside_workspace(PathBuf::from(&f.original_path).as_path(), workspaces)?;
+        if !snap_dir.join(&f.stored_name).exists() {
+            return Err(AppError::Message(format!(
+                "Stored copy missing (snapshot damaged): {}",
+                f.stored_name
+            )));
+        }
+    }
+
     let mut restored = 0usize;
     for f in &meta.files {
         let src = snap_dir.join(&f.stored_name);
@@ -148,21 +157,38 @@ pub fn restore_snapshot(id: &str) -> AppResult<usize> {
             fs::create_dir_all(parent)?;
         }
         if dest.exists() {
-            let ext = dest
-                .extension()
-                .map(|e| e.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let bak = if ext.is_empty() {
-                PathBuf::from(format!("{}.bak-before-restore", dest.display()))
-            } else {
-                dest.with_extension(format!("{ext}.bak-before-restore"))
-            };
-            let _ = fs::rename(&dest, bak);
+            let bak = unique_backup(&dest);
+            fs::rename(&dest, bak)?;
         }
         fs::copy(&src, &dest)?;
         restored += 1;
     }
     Ok(restored)
+}
+
+/// `name.bak-before-restore.ext`, `name.bak-before-restore-2.ext`, …
+fn unique_backup(dest: &Path) -> PathBuf {
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let ext = dest
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_string()))
+        .unwrap_or_default();
+    let mut n = 0u32;
+    loop {
+        let name = if n == 0 {
+            format!("{stem}.bak-before-restore{ext}")
+        } else {
+            format!("{stem}.bak-before-restore-{n}{ext}")
+        };
+        let candidate = dest.with_file_name(&name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 pub fn delete_snapshot(id: &str) -> AppResult<()> {
@@ -179,19 +205,6 @@ pub fn delete_snapshot(id: &str) -> AppResult<()> {
         fs::remove_dir_all(&snap_dir)?;
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-pub fn snapshot_workspace_files(root: &Path, label: &str) -> AppResult<SnapshotMeta> {
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.is_file() {
-            paths.push(p.to_string_lossy().to_string());
-        }
-    }
-    create_snapshot(&paths, label)
 }
 
 #[cfg(test)]
@@ -223,6 +236,15 @@ mod tests {
     }
 
     use std::sync::MutexGuard;
+
+    fn workspace_for(dir: &std::path::Path) -> Vec<Workspace> {
+        vec![Workspace {
+            id: "test-ws".into(),
+            name: "test".into(),
+            path: dir.to_string_lossy().to_string(),
+            created_at: String::new(),
+        }]
+    }
 
     #[test]
     fn test_create_and_list_snapshot() {
@@ -267,12 +289,59 @@ mod tests {
         fs::write(&f1, b"modified content").ok();
 
         // Restore
-        let count = restore_snapshot(&meta.id).expect("restore");
+        let count = restore_snapshot(&meta.id, &workspace_for(dir.path())).expect("restore");
         assert!(count > 0, "should restore at least one file");
 
         // Verify content
         let restored = fs::read_to_string(&f1).expect("read restored");
         assert_eq!(restored, "original content", "content should match original");
+    }
+
+    #[test]
+    fn test_restore_rejects_outside_workspace() {
+        let _g = setup();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("secret.txt");
+        fs::write(&f1, b"data").ok();
+
+        let meta =
+            create_snapshot(&[f1.to_string_lossy().to_string()], "ws-test").expect("create");
+
+        // Restoring with a workspace that does NOT contain the file must fail
+        // and must NOT modify the file.
+        let result = restore_snapshot(&meta.id, &workspace_for(outside.path()));
+        assert!(result.is_err(), "restore outside workspace should error");
+        assert_eq!(
+            fs::read_to_string(&f1).unwrap(),
+            "data",
+            "file must be untouched on validation failure"
+        );
+    }
+
+    #[test]
+    fn test_repeated_restore_keeps_numbered_backups() {
+        let _g = setup();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("a.txt");
+        fs::write(&f1, b"v1").ok();
+
+        let meta =
+            create_snapshot(&[f1.to_string_lossy().to_string()], "bak-test").expect("create");
+
+        // Restore once → v1 replaces v2, backup of v2 created
+        fs::write(&f1, b"v2").ok();
+        restore_snapshot(&meta.id, &workspace_for(dir.path())).expect("restore 1");
+        // Restore again → must NOT overwrite the first backup
+        fs::write(&f1, b"v3").ok();
+        restore_snapshot(&meta.id, &workspace_for(dir.path())).expect("restore 2");
+
+        let bak1 = dir.path().join("a.bak-before-restore.txt");
+        let bak2 = dir.path().join("a.bak-before-restore-1.txt");
+        assert!(bak1.exists(), "first backup should exist");
+        assert!(bak2.exists(), "second backup should have a unique name");
+        assert_eq!(fs::read_to_string(&bak1).unwrap(), "v2");
+        assert_eq!(fs::read_to_string(&bak2).unwrap(), "v3");
     }
 
     #[test]

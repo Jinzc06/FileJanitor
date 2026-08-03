@@ -1,9 +1,26 @@
-use crate::config::{AppError, AppResult, Workspace};
+use crate::config::{move_file, AppError, AppResult, MoveRecord, Workspace};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+
+/// Directories that are never traversed / listed / organized.
+pub(crate) const SKIP_DIRS: [&str; 7] = [
+    ".git",
+    "node_modules",
+    "target",
+    ".filejanitor",
+    ".venv",
+    "__pycache__",
+    "_DuplicatesReview",
+];
+
+pub(crate) fn skip_dir(name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -14,7 +31,6 @@ pub struct FileEntry {
     pub size: u64,
     pub modified_ms: u64,
     pub is_dir: bool,
-    pub content_hash: Option<String>,
     pub in_git: bool,
 }
 
@@ -28,7 +44,12 @@ pub struct LargeFileEntry {
     pub suggestion: String,
 }
 
-pub fn list_files(workspace: &Workspace, query: Option<&str>, max: usize) -> AppResult<Vec<FileEntry>> {
+pub fn list_files(
+    workspace: &Workspace,
+    query: Option<&str>,
+    max: usize,
+    offset: usize,
+) -> AppResult<Vec<FileEntry>> {
     let root = PathBuf::from(&workspace.path);
     if !root.exists() {
         return Err(AppError::Message(format!(
@@ -45,18 +66,14 @@ pub fn list_files(workspace: &Workspace, query: Option<&str>, max: usize) -> App
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !(e.file_type().is_dir()
-                && matches!(
-                    name.as_ref(),
-                    ".git" | "node_modules" | "target" | ".filejanitor" | ".venv" | "__pycache__"
-                ))
+            if e.file_type().is_dir() {
+                !skip_dir(&e.file_name().to_string_lossy())
+            } else {
+                true
+            }
         })
         .filter_map(|e| e.ok())
     {
-        if out.len() >= max {
-            break;
-        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if path == root {
@@ -98,13 +115,14 @@ pub fn list_files(workspace: &Workspace, query: Option<&str>, max: usize) -> App
             size: if meta.is_file() { meta.len() } else { 0 },
             modified_ms,
             is_dir: meta.is_dir(),
-            content_hash: None,
             in_git: git_roots.iter().any(|r| path.starts_with(r)),
         });
     }
 
+    // Sort first, then paginate — WalkDir order is not alphabetical, so
+    // truncating before sorting would split pages on an unstable boundary.
     out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    Ok(out)
+    Ok(out.into_iter().skip(offset).take(max).collect())
 }
 
 /// Find all Git repository roots under `root` (including `root` itself) in a
@@ -148,9 +166,17 @@ pub fn find_duplicates(files: &[FileEntry]) -> Vec<Vec<String>> {
 }
 
 pub fn file_hash(path: &Path) -> AppResult<String> {
-    let bytes = fs::read(path)?;
+    let file = fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -183,12 +209,11 @@ pub fn find_large_files(workspace: &Workspace, top_n: usize) -> AppResult<Vec<La
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !(e.file_type().is_dir()
-                && matches!(
-                    name.as_ref(),
-                    ".git" | "node_modules" | "target" | ".filejanitor" | ".venv" | "__pycache__"
-                ))
+            if e.file_type().is_dir() {
+                !skip_dir(&e.file_name().to_string_lossy())
+            } else {
+                true
+            }
         })
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
@@ -228,7 +253,8 @@ pub fn find_large_files(workspace: &Workspace, top_n: usize) -> AppResult<Vec<La
 }
 
 /// Move all but the first file in a duplicate group to `_DuplicatesReview/` inside the workspace.
-pub fn move_to_review(workspace_path: &str, group: &[String]) -> AppResult<usize> {
+/// Returns the moves so the caller can record them in the undo log.
+pub fn move_to_review(workspace_path: &str, group: &[String]) -> AppResult<Vec<MoveRecord>> {
     let root = PathBuf::from(workspace_path);
     if !root.is_dir() {
         return Err(AppError::Message("Workspace path is not a directory".into()));
@@ -256,38 +282,182 @@ pub fn move_to_review(workspace_path: &str, group: &[String]) -> AppResult<usize
         }
     }
 
-    let mut moved = 0usize;
+    let mut moves = Vec::new();
+    let mut reserved: HashSet<PathBuf> = HashSet::new();
     // Keep the first file, move the rest
     for path_str in &group[1..] {
         let src = PathBuf::from(path_str);
         if !src.exists() {
             continue;
         }
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("dup_{}", moved));
-        let dest = review_dir.join(&name);
-        // If dest already exists, add a suffix
-        let dest = if dest.exists() {
-            let stem = src
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".into());
-            let ext = src
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-                .unwrap_or_default();
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            review_dir.join(format!("{}_{}{}", stem, ts, ext))
-        } else {
-            dest
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let ext = src
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+
+        // Uniquify with a counter suffix (a.pdf, a-1.pdf, a-2.pdf, …)
+        let dest = {
+            let mut n = 0u32;
+            loop {
+                let name = if n == 0 {
+                    format!("{stem}{ext}")
+                } else {
+                    format!("{stem}-{n}{ext}")
+                };
+                let candidate = review_dir.join(&name);
+                if !candidate.exists() && !reserved.contains(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+            }
         };
-        fs::rename(&src, &dest)?;
-        moved += 1;
+        reserved.insert(dest.clone());
+        move_file(&src, &dest)?;
+        moves.push(MoveRecord {
+            from: src.to_string_lossy().to_string(),
+            to: dest.to_string_lossy().to_string(),
+        });
     }
-    Ok(moved)
+    Ok(moves)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn workspace_for(dir: &Path) -> Workspace {
+        Workspace {
+            id: "test-ws".into(),
+            name: "test".into(),
+            path: dir.to_string_lossy().to_string(),
+            created_at: String::new(),
+        }
+    }
+
+    fn touch(root: &Path, rel: &str, content: &[u8]) -> PathBuf {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_list_files_pagination_and_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace_for(dir.path());
+        touch(dir.path(), "a.txt", b"1");
+        touch(dir.path(), "b.txt", b"2");
+        touch(dir.path(), "c.txt", b"3");
+        touch(dir.path(), "d.pdf", b"4");
+
+        let page1 = list_files(&ws, None, 2, 0).unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].name, "a.txt");
+        assert_eq!(page1[1].name, "b.txt");
+
+        let page2 = list_files(&ws, None, 2, 2).unwrap();
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].name, "c.txt");
+        assert_eq!(page2[1].name, "d.pdf");
+
+        let filtered = list_files(&ws, Some("pdf"), 10, 0).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "d.pdf");
+    }
+
+    #[test]
+    fn test_list_files_skips_review_and_noise_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace_for(dir.path());
+        touch(dir.path(), "keep.txt", b"x");
+        touch(dir.path(), "_DuplicatesReview/dup.txt", b"x");
+        touch(dir.path(), "node_modules/pkg/index.js", b"x");
+        touch(dir.path(), ".venv/lib/x.py", b"x");
+
+        let files = list_files(&ws, None, 100, 0).unwrap();
+        assert_eq!(files.len(), 1, "only keep.txt should be listed");
+        assert_eq!(files[0].name, "keep.txt");
+    }
+
+    #[test]
+    fn test_find_duplicates_groups_same_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace_for(dir.path());
+        let a = touch(dir.path(), "a.txt", b"same");
+        let b = touch(dir.path(), "b.txt", b"same");
+        touch(dir.path(), "c.txt", b"different");
+
+        let files = list_files(&ws, None, 100, 0).unwrap();
+        let groups = find_duplicates(&files);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+        assert!(groups[0].contains(&a.to_string_lossy().to_string()));
+        assert!(groups[0].contains(&b.to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn test_move_to_review_moves_all_but_first_and_undoable() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace_for(dir.path());
+        let a = touch(dir.path(), "a.txt", b"same");
+        let b = touch(dir.path(), "b.txt", b"same");
+        let group = vec![
+            a.to_string_lossy().to_string(),
+            b.to_string_lossy().to_string(),
+        ];
+
+        let moves = move_to_review(&ws.path, &group).unwrap();
+        assert_eq!(moves.len(), 1, "first file kept, rest moved");
+        assert!(a.exists(), "first file stays in place");
+        assert!(!b.exists(), "second file moved to review");
+
+        // Destination must be inside _DuplicatesReview and the move recorded
+        let dest = PathBuf::from(&moves[0].to);
+        assert!(dest.exists());
+        let canonical_review = dir.path().canonicalize().unwrap().join("_DuplicatesReview");
+        assert!(
+            dest.starts_with(canonical_review),
+            "dest must live in the review dir"
+        );
+
+        // Undo puts it back
+        crate::rules::undo_moves(&moves).unwrap();
+        assert!(b.exists(), "undo should restore the file");
+    }
+
+    #[test]
+    fn test_move_to_review_same_name_collision_gets_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace_for(dir.path());
+        let a = touch(dir.path(), "a.txt", b"same");
+        let b = touch(dir.path(), "b.txt", b"same");
+        let c = touch(dir.path(), "sub/b.txt", b"same");
+        let group = vec![
+            a.to_string_lossy().to_string(),
+            b.to_string_lossy().to_string(),
+            c.to_string_lossy().to_string(),
+        ];
+
+        let moves = move_to_review(&ws.path, &group).unwrap();
+        assert_eq!(moves.len(), 2);
+        let names: Vec<String> = moves
+            .iter()
+            .map(|m| {
+                PathBuf::from(&m.to)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        assert!(names.contains(&"b.txt".to_string()));
+        assert!(names.contains(&"b-1.txt".to_string()));
+    }
 }

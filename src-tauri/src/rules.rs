@@ -1,5 +1,7 @@
-use crate::config::{AppError, AppResult, MoveRecord};
+use crate::config::{move_file, AppError, AppResult, MoveRecord};
+use crate::indexer::skip_dir;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -44,7 +46,7 @@ pub fn preview_organize_with_depth(
     // Build a set of target dir names so we skip files already inside them.
     let target_names: std::collections::HashSet<&str> =
         rules.iter().map(|r| r.target_dir.as_str()).collect();
-
+    let mut reserved: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::new();
 
     for entry in WalkDir::new(root)
@@ -53,13 +55,9 @@ pub fn preview_organize_with_depth(
         .into_iter()
         .filter_entry(|e| {
             // Skip hidden dirs and known noise
-            let name = e.file_name().to_string_lossy();
             if e.file_type().is_dir() {
-                !matches!(
-                    name.as_ref(),
-                    ".git" | "node_modules" | "target" | ".filejanitor" | ".venv" | "__pycache__"
-                        | "_DuplicatesReview"
-                ) && !target_names.contains(name.as_ref())
+                let name = e.file_name().to_string_lossy();
+                !skip_dir(&name) && !target_names.contains(name.as_ref())
             } else {
                 true
             }
@@ -99,13 +97,14 @@ pub fn preview_organize_with_depth(
             }
 
             let dest_dir = root.join(&rule.target_dir);
-            let dest = dest_dir.join(&name);
-            if dest == path {
+            let dest_path = dest_dir.join(&name);
+            if dest_path == path {
                 break;
             }
 
-            // Uniquify if target already exists somewhere else
-            let dest = if dest.exists() {
+            // Uniquify if the target already exists or is claimed by an
+            // earlier plan item (a-1, a-2, … instead of opaque timestamps).
+            let dest = if dest_path.exists() || reserved.contains(&dest_path) {
                 let stem = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
@@ -114,14 +113,11 @@ pub fn preview_organize_with_depth(
                     .extension()
                     .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
                     .unwrap_or_default();
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                dest_dir.join(format!("{}_{}{}", stem, ts, ext))
+                unique_dest(&dest_dir, &stem, &ext, &reserved)
             } else {
-                dest
+                dest_path
             };
+            reserved.insert(dest.clone());
 
             let rel = path
                 .strip_prefix(root)
@@ -140,7 +136,52 @@ pub fn preview_organize_with_depth(
     Ok(OrganizePlan { items })
 }
 
+/// Pick `stem.ext`, `stem-1.ext`, `stem-2.ext`, … skipping existing paths
+/// and paths already reserved by other plan items.
+fn unique_dest(dest_dir: &Path, stem: &str, ext: &str, reserved: &HashSet<PathBuf>) -> PathBuf {
+    let mut n = 0u32;
+    loop {
+        let name = if n == 0 {
+            format!("{stem}{ext}")
+        } else {
+            format!("{stem}-{n}{ext}")
+        };
+        let candidate = dest_dir.join(&name);
+        if !candidate.exists() && !reserved.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Validate the plan up front (all sources exist, no target collisions),
+/// then move each item; if any move fails, roll back the ones already done
+/// so a failure never leaves a half-applied, un-undoable state.
 pub fn apply_organize(plan: &OrganizePlan) -> AppResult<Vec<MoveRecord>> {
+    let mut tos: HashSet<PathBuf> = HashSet::new();
+    for item in &plan.items {
+        let from = PathBuf::from(&item.from);
+        let to = PathBuf::from(&item.to);
+        if from == to {
+            return Err(AppError::Message(format!("Source equals target: {}", item.from)));
+        }
+        if !from.exists() {
+            return Err(AppError::Message(format!(
+                "Source no longer exists (moved or deleted): {}",
+                item.from
+            )));
+        }
+        if to.exists() {
+            return Err(AppError::Message(format!("Target already exists: {}", item.to)));
+        }
+        if !tos.insert(to) {
+            return Err(AppError::Message(format!(
+                "Duplicate target in plan: {}",
+                item.to
+            )));
+        }
+    }
+
     let mut moves = Vec::new();
     for item in &plan.items {
         let from = PathBuf::from(&item.from);
@@ -148,17 +189,21 @@ pub fn apply_organize(plan: &OrganizePlan) -> AppResult<Vec<MoveRecord>> {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
-        if to.exists() {
-            return Err(AppError::Message(format!(
-                "Target already exists: {}",
-                item.to
-            )));
+        match move_file(&from, &to) {
+            Ok(()) => moves.push(MoveRecord {
+                from: item.from.clone(),
+                to: item.to.clone(),
+            }),
+            Err(e) => {
+                for m in moves.iter().rev() {
+                    let _ = move_file(Path::new(&m.to), Path::new(&m.from));
+                }
+                return Err(AppError::Message(format!(
+                    "Move failed ({e}); rolled back {} already-applied move(s)",
+                    moves.len()
+                )));
+            }
         }
-        fs::rename(&from, &to)?;
-        moves.push(MoveRecord {
-            from: item.from.clone(),
-            to: item.to.clone(),
-        });
     }
     Ok(moves)
 }
@@ -176,64 +221,24 @@ pub fn undo_moves(moves: &[MoveRecord]) -> AppResult<()> {
                 m.from
             )));
         }
-        fs::rename(&from, &to)?;
+        move_file(&from, &to)?;
     }
     Ok(())
 }
 
+/// Default rules built from the shared category table so organize and
+/// AI classification always agree on destinations. One rule per extension.
 pub fn default_course_rules() -> Vec<OrganizeRule> {
-    vec![
-        OrganizeRule {
-            extension: Some("pdf".into()),
-            name_contains: None,
-            target_dir: "Docs/PDF".into(),
-        },
-        OrganizeRule {
-            extension: Some("md".into()),
-            name_contains: None,
-            target_dir: "Docs/Markdown".into(),
-        },
-        OrganizeRule {
-            extension: Some("docx".into()),
-            name_contains: None,
-            target_dir: "Docs/Word".into(),
-        },
-        OrganizeRule {
-            extension: Some("pptx".into()),
-            name_contains: None,
-            target_dir: "Docs/Slides".into(),
-        },
-        OrganizeRule {
-            extension: Some("py".into()),
-            name_contains: None,
-            target_dir: "Code/Python".into(),
-        },
-        OrganizeRule {
-            extension: Some("rs".into()),
-            name_contains: None,
-            target_dir: "Code/Rust".into(),
-        },
-        OrganizeRule {
-            extension: Some("ipynb".into()),
-            name_contains: None,
-            target_dir: "Code/Notebooks".into(),
-        },
-        OrganizeRule {
-            extension: Some("zip".into()),
-            name_contains: None,
-            target_dir: "Archives".into(),
-        },
-        OrganizeRule {
-            extension: Some("png".into()),
-            name_contains: None,
-            target_dir: "Media/Images".into(),
-        },
-        OrganizeRule {
-            extension: Some("jpg".into()),
-            name_contains: None,
-            target_dir: "Media/Images".into(),
-        },
-    ]
+    crate::categories::TABLE
+        .iter()
+        .flat_map(|c| {
+            c.extensions.iter().map(|ext| OrganizeRule {
+                extension: Some((*ext).into()),
+                name_contains: None,
+                target_dir: c.target.into(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -262,7 +267,7 @@ mod tests {
         let (root, _tmp) = temp_workspace();
         touch(&root, "lecture1.pdf");
         touch(&root, "notes.md");
-        touch(&root, "data.csv");
+        touch(&root, "data.xyz");
 
         let rules = default_course_rules();
         let plan = preview_organize(&root, &rules).expect("preview succeed");
@@ -275,8 +280,65 @@ mod tests {
         let md = plan.items.iter().find(|i| i.from.ends_with("notes.md"));
         assert!(md.is_some(), "md should be in plan");
 
-        let csv = plan.items.iter().find(|i| i.from.ends_with("data.csv"));
-        assert!(csv.is_none(), "csv should NOT be in default plan");
+        let xyz = plan.items.iter().find(|i| i.from.ends_with("data.xyz"));
+        assert!(xyz.is_none(), "unknown extension should NOT be in plan");
+    }
+
+    #[test]
+    fn test_preview_organize_csv_matches_sheets() {
+        let (root, _tmp) = temp_workspace();
+        touch(&root, "grades.csv");
+        let plan = preview_organize(&root, &default_course_rules()).expect("preview");
+        let csv = plan.items.iter().find(|i| i.from.ends_with("grades.csv"));
+        assert!(csv.is_some(), "csv should be matched by default rules");
+        assert!(csv.unwrap().to.contains("Docs/Sheets"));
+    }
+
+    #[test]
+    fn test_preview_same_name_collision_unique_dests() {
+        let (root, _tmp) = temp_workspace();
+        touch(&root, "a/lecture.pdf");
+        touch(&root, "b/lecture.pdf");
+
+        let plan = preview_organize(&root, &default_course_rules()).expect("preview");
+        let mut dests: Vec<&str> = plan.items.iter().map(|i| i.to.as_str()).collect();
+        dests.sort_unstable();
+        dests.dedup();
+        assert_eq!(dests.len(), plan.items.len(), "plan targets must be unique");
+        assert!(dests.iter().any(|d| d.contains("Docs/PDF")));
+    }
+
+    #[test]
+    fn test_apply_validate_fails_before_any_move() {
+        let (root, _tmp) = temp_workspace();
+        let src = touch(&root, "notes.md");
+        let rules = default_course_rules();
+        let plan = preview_organize(&root, &rules).expect("preview succeed");
+        assert!(!plan.items.is_empty());
+
+        // Claim the first target so pre-validation must reject the plan
+        let dest = PathBuf::from(&plan.items[0].to);
+        fs::create_dir_all(dest.parent().unwrap()).ok();
+        fs::write(&dest, b"blocker").ok();
+
+        let result = apply_organize(&plan);
+        assert!(result.is_err(), "should fail when target exists");
+        assert!(src.exists(), "source should NOT be touched on validation failure");
+    }
+
+    #[test]
+    fn test_apply_validate_missing_source() {
+        let (root, _tmp) = temp_workspace();
+        touch(&root, "notes.md");
+        let rules = default_course_rules();
+        let plan = preview_organize(&root, &rules).expect("preview succeed");
+        assert!(!plan.items.is_empty());
+
+        // Delete the source after preview
+        fs::remove_file(&plan.items[0].from).ok();
+
+        let result = apply_organize(&plan);
+        assert!(result.is_err(), "should fail when source is missing");
     }
 
     #[test]

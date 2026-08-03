@@ -8,6 +8,7 @@ interface SettingsPanelProps {
   dataDir: string;
   onAiEnabledChange: (v: boolean) => void;
   onAutoSnapshotChange: (v: boolean) => void;
+  onNotify: (msg: string) => void;
 }
 
 export default function SettingsPanel({
@@ -16,6 +17,7 @@ export default function SettingsPanel({
   dataDir,
   onAiEnabledChange,
   onAutoSnapshotChange,
+  onNotify,
 }: SettingsPanelProps) {
   const [providerCfg, setProviderCfg] = useState<AiProviderConfig>({
     type: "heuristic",
@@ -26,22 +28,28 @@ export default function SettingsPanel({
   );
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("gpt-4.1-nano");
+  const [keyStored, setKeyStored] = useState(false);
+
+  const applyConfig = useCallback((cfg: AiProviderConfig) => {
+    setProviderCfg(cfg);
+    setKeyStored(cfg.type === "llm" && !!cfg.key_stored);
+    if (cfg.type === "llm") {
+      setEndpoint(cfg.endpoint);
+      setApiKey(cfg.api_key);
+      setModel(cfg.model);
+    }
+  }, []);
 
   const loadConfig = useCallback(async () => {
     try {
       const cfg = await invoke<AiProviderConfig>("get_ai_config");
-      setProviderCfg(cfg);
-      if (cfg.type === "llm") {
-        setEndpoint(cfg.endpoint);
-        setApiKey(cfg.api_key);
-        setModel(cfg.model);
-      }
+      applyConfig(cfg);
       const name = await invoke<string>("ai_provider_name");
       setProviderName(name);
     } catch (e) {
       console.error(e);
     }
-  }, []);
+  }, [applyConfig]);
 
   useEffect(() => {
     loadConfig();
@@ -57,10 +65,23 @@ export default function SettingsPanel({
       cfg = { type: "off" };
     }
     try {
-      await invoke("set_ai_config", { config: cfg });
-      setProviderCfg(cfg);
+      const saved = await invoke<AiProviderConfig>("set_ai_config", {
+        config: cfg,
+      });
+      applyConfig(saved);
       const name = await invoke<string>("ai_provider_name");
       setProviderName(name);
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  async function clearKey() {
+    try {
+      await invoke("clear_llm_key");
+      setKeyStored(false);
+      setApiKey("");
+      onNotify("LLM API key cleared");
     } catch (e) {
       console.error(e);
     }
@@ -90,7 +111,7 @@ export default function SettingsPanel({
           >
             <option value="heuristic">启发式（本地）</option>
             <option value="llm">LLM（远程 API）</option>
-            <option value="off">关闭</option>
+            <option value="off">关闭（不给出任何建议）</option>
           </select>
         </div>
 
@@ -110,9 +131,18 @@ export default function SettingsPanel({
                 type="password"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
-                placeholder="sk-…"
+                placeholder={
+                  keyStored
+                    ? "已保存到系统钥匙串，留空保持不变"
+                    : "sk-…"
+                }
               />
             </label>
+            {keyStored && (
+              <button className="small" onClick={clearKey}>
+                清除已保存的 Key
+              </button>
+            )}
             <label className="block">
               Model
               <input
@@ -121,13 +151,12 @@ export default function SettingsPanel({
                 placeholder="gpt-4.1-nano"
               />
             </label>
-            <button
-              onClick={() =>
-                saveConfig("llm")
-              }
-            >
-              保存 LLM 配置
-            </button>
+            <button onClick={() => saveConfig("llm")}>保存 LLM 配置</button>
+            <p className="meta">
+              {keyStored
+                ? "API Key 已存入系统钥匙串（keychain），不会写入配置文件。"
+                : "Key 会随配置文件保存（当前环境无法使用钥匙串）。"}
+            </p>
           </div>
         )}
       </div>
