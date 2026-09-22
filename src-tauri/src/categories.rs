@@ -9,38 +9,122 @@ pub struct CategoryRule {
 
 pub(crate) const TABLE: [CategoryRule; 28] = [
     // Docs
-    CategoryRule { extensions: &["pdf"], target: "Docs/PDF" },
-    CategoryRule { extensions: &["doc", "docx"], target: "Docs/Word" },
-    CategoryRule { extensions: &["xls", "xlsx", "csv"], target: "Docs/Sheets" },
-    CategoryRule { extensions: &["ppt", "pptx"], target: "Docs/Slides" },
-    CategoryRule { extensions: &["md"], target: "Docs/Markdown" },
-    CategoryRule { extensions: &["txt", "rst"], target: "Docs/Text" },
-    CategoryRule { extensions: &["tex", "bib"], target: "Docs/Latex" },
+    CategoryRule {
+        extensions: &["pdf"],
+        target: "Docs/PDF",
+    },
+    CategoryRule {
+        extensions: &["doc", "docx"],
+        target: "Docs/Word",
+    },
+    CategoryRule {
+        extensions: &["xls", "xlsx", "csv"],
+        target: "Docs/Sheets",
+    },
+    CategoryRule {
+        extensions: &["ppt", "pptx"],
+        target: "Docs/Slides",
+    },
+    CategoryRule {
+        extensions: &["md"],
+        target: "Docs/Markdown",
+    },
+    CategoryRule {
+        extensions: &["txt", "rst"],
+        target: "Docs/Text",
+    },
+    CategoryRule {
+        extensions: &["tex", "bib"],
+        target: "Docs/Latex",
+    },
     // Code
-    CategoryRule { extensions: &["py"], target: "Code/Python" },
-    CategoryRule { extensions: &["rs"], target: "Code/Rust" },
-    CategoryRule { extensions: &["ts", "tsx"], target: "Code/TypeScript" },
-    CategoryRule { extensions: &["js", "jsx"], target: "Code/JavaScript" },
-    CategoryRule { extensions: &["c", "h"], target: "Code/C" },
-    CategoryRule { extensions: &["cpp", "hpp", "cc", "cxx"], target: "Code/Cpp" },
-    CategoryRule { extensions: &["java"], target: "Code/Java" },
-    CategoryRule { extensions: &["go"], target: "Code/Go" },
-    CategoryRule { extensions: &["ipynb"], target: "Code/Notebooks" },
-    CategoryRule { extensions: &["sh", "bash", "zsh"], target: "Code/Scripts" },
-    CategoryRule { extensions: &["sql"], target: "Code/SQL" },
-    CategoryRule { extensions: &["html", "htm"], target: "Code/Web" },
-    CategoryRule { extensions: &["css", "scss", "less"], target: "Code/Styles" },
-    CategoryRule { extensions: &["json", "yaml", "yml", "toml", "xml"], target: "Code/Config" },
+    CategoryRule {
+        extensions: &["py"],
+        target: "Code/Python",
+    },
+    CategoryRule {
+        extensions: &["rs"],
+        target: "Code/Rust",
+    },
+    CategoryRule {
+        extensions: &["ts", "tsx"],
+        target: "Code/TypeScript",
+    },
+    CategoryRule {
+        extensions: &["js", "jsx"],
+        target: "Code/JavaScript",
+    },
+    CategoryRule {
+        extensions: &["c", "h"],
+        target: "Code/C",
+    },
+    CategoryRule {
+        extensions: &["cpp", "hpp", "cc", "cxx"],
+        target: "Code/Cpp",
+    },
+    CategoryRule {
+        extensions: &["java"],
+        target: "Code/Java",
+    },
+    CategoryRule {
+        extensions: &["go"],
+        target: "Code/Go",
+    },
+    CategoryRule {
+        extensions: &["ipynb"],
+        target: "Code/Notebooks",
+    },
+    CategoryRule {
+        extensions: &["sh", "bash", "zsh"],
+        target: "Code/Scripts",
+    },
+    CategoryRule {
+        extensions: &["sql"],
+        target: "Code/SQL",
+    },
+    CategoryRule {
+        extensions: &["html", "htm"],
+        target: "Code/Web",
+    },
+    CategoryRule {
+        extensions: &["css", "scss", "less"],
+        target: "Code/Styles",
+    },
+    CategoryRule {
+        extensions: &["json", "yaml", "yml", "toml", "xml"],
+        target: "Code/Config",
+    },
     // Media
-    CategoryRule { extensions: &["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"], target: "Media/Images" },
-    CategoryRule { extensions: &["mp4", "mov", "avi", "mkv", "webm"], target: "Media/Videos" },
-    CategoryRule { extensions: &["mp3", "wav", "flac", "ogg", "aac", "m4a"], target: "Media/Audio" },
+    CategoryRule {
+        extensions: &["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"],
+        target: "Media/Images",
+    },
+    CategoryRule {
+        extensions: &["mp4", "mov", "avi", "mkv", "webm"],
+        target: "Media/Videos",
+    },
+    CategoryRule {
+        extensions: &["mp3", "wav", "flac", "ogg", "aac", "m4a"],
+        target: "Media/Audio",
+    },
     // Archives
-    CategoryRule { extensions: &["zip", "tar", "gz", "bz2", "xz", "7z", "rar"], target: "Archives" },
+    CategoryRule {
+        extensions: &["zip", "tar", "gz", "bz2", "xz", "7z", "rar"],
+        target: "Archives",
+    },
     // Data
-    CategoryRule { extensions: &["log"], target: "Data/Logs" },
-    CategoryRule { extensions: &["pkl", "pickle", "pt", "onnx", "bin"], target: "Data/Models" },
-    CategoryRule { extensions: &["npy", "npz", "h5", "hdf5"], target: "Data/Numeric" },
+    CategoryRule {
+        extensions: &["log"],
+        target: "Data/Logs",
+    },
+    CategoryRule {
+        extensions: &["pkl", "pickle", "pt", "onnx", "bin"],
+        target: "Data/Models",
+    },
+    CategoryRule {
+        extensions: &["npy", "npz", "h5", "hdf5"],
+        target: "Data/Numeric",
+    },
 ];
 
 /// Map a file (by extension, with name-based fallbacks) to a category path.
@@ -91,6 +175,10 @@ mod tests {
         let mut sorted = all.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), all.len(), "extensions must be unique across rules");
+        assert_eq!(
+            sorted.len(),
+            all.len(),
+            "extensions must be unique across rules"
+        );
     }
 }

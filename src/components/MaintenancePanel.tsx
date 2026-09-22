@@ -4,6 +4,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import type {
   ReviewItem,
   StaleFileEntry,
+  UndoEntry,
   WorkspaceStats,
 } from "../types";
 import { formatSize } from "../types";
@@ -30,14 +31,22 @@ export default function MaintenancePanel({
   const [staleFiles, setStaleFiles] = useState<StaleFileEntry[]>([]);
   const [staleSel, setStaleSel] = useState<Set<string>>(new Set());
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([]);
+  // Local busy flag: the panel's operations don't go through the global
+  // `run()` in App, so without this the buttons stay clickable while a
+  // long scan is in flight and fire duplicate invokes.
+  const [localBusy, setLocalBusy] = useState(false);
 
   const enabled = !!activeId;
+  const blocked = !!busy || localBusy;
 
   async function run(_label: string, fn: () => Promise<void>) {
+    setLocalBusy(true);
     try {
       await fn();
     } catch (e) {
       onNotify(String(e));
+    } finally {
+      setLocalBusy(false);
     }
   }
 
@@ -85,11 +94,15 @@ export default function MaintenancePanel({
     );
     if (!ok) return;
     await run("清理空文件夹…", async () => {
-      await invoke("delete_empty_dirs", {
+      const entry = await invoke<UndoEntry>("delete_empty_dirs", {
         workspaceId: activeId,
         dirs: [...emptySel],
       });
-      onNotify(`已清理 ${emptySel.size} 个空文件夹（可撤销）`);
+      const skipped = emptySel.size - entry.moves.length;
+      onNotify(
+        `已清理 ${entry.moves.length} 个空文件夹（可撤销）` +
+          (skipped > 0 ? `，${skipped} 个已不再为空、自动跳过` : ""),
+      );
       await scanEmptyDirs();
     });
   }
@@ -206,7 +219,7 @@ export default function MaintenancePanel({
       <div className="setting-group">
         <div className="row">
           <h3>工作区统计</h3>
-          <button className="small" onClick={loadStats} disabled={!enabled || !!busy}>
+          <button className="small" onClick={loadStats} disabled={!enabled || blocked}>
             刷新统计
           </button>
         </div>
@@ -271,20 +284,20 @@ export default function MaintenancePanel({
       <div className="setting-group">
         <div className="row">
           <h3>空文件夹</h3>
-          <button className="small" onClick={scanEmptyDirs} disabled={!enabled || !!busy}>
+          <button className="small" onClick={scanEmptyDirs} disabled={!enabled || blocked}>
             扫描
           </button>
           <button
             className="small danger"
             onClick={deleteSelectedEmptyDirs}
-            disabled={emptySel.size === 0 || !!busy}
+            disabled={emptySel.size === 0 || blocked}
           >
             清理所选（{emptySel.size}）
           </button>
           <button
             className="small danger"
             onClick={purgeTrash}
-            disabled={!enabled || !!busy}
+            disabled={!enabled || blocked}
             title="永久删除 .filejanitor/trash 中的内容"
           >
             清空暂存区
@@ -332,13 +345,13 @@ export default function MaintenancePanel({
             title="多少天未修改"
           />
           <span className="meta">天未修改</span>
-          <button className="small" onClick={scanStale} disabled={!enabled || !!busy}>
+          <button className="small" onClick={scanStale} disabled={!enabled || blocked}>
             扫描
           </button>
           <button
             className="small danger"
             onClick={trashSelectedStale}
-            disabled={staleSel.size === 0 || !!busy}
+            disabled={staleSel.size === 0 || blocked}
           >
             移到废纸篓（{staleSel.size}）
           </button>
@@ -382,7 +395,7 @@ export default function MaintenancePanel({
       <div className="setting-group">
         <div className="row">
           <h3>复核区（_DuplicatesReview）</h3>
-          <button className="small" onClick={loadReview} disabled={!enabled || !!busy}>
+          <button className="small" onClick={loadReview} disabled={!enabled || blocked}>
             刷新
           </button>
         </div>

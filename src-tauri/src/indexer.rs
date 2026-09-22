@@ -1,4 +1,6 @@
-use crate::config::{move_file, AppError, AppResult, MoveRecord, Workspace};
+use crate::config::{
+    atomic_write, move_file, privacy_excluded, AppError, AppResult, MoveRecord, Workspace,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -60,6 +62,7 @@ pub fn list_files(
     query: Option<&str>,
     max: usize,
     offset: usize,
+    excludes: &[String],
 ) -> AppResult<Vec<FileEntry>> {
     let root = PathBuf::from(&workspace.path);
     if !root.exists() {
@@ -77,6 +80,10 @@ pub fn list_files(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // Privacy exclusions are invisible to the file listing too.
+            if e.depth() > 0 && privacy_excluded(excludes, e.path()) {
+                return false;
+            }
             if e.file_type().is_dir() {
                 !skip_dir(&e.file_name().to_string_lossy())
             } else {
@@ -96,10 +103,7 @@ pub fn list_files(
             .unwrap_or(path)
             .to_string_lossy()
             .to_string();
-        if !q.is_empty()
-            && !name.to_lowercase().contains(&q)
-            && !rel.to_lowercase().contains(&q)
-        {
+        if !q.is_empty() && !name.to_lowercase().contains(&q) && !rel.to_lowercase().contains(&q) {
             continue;
         }
 
@@ -169,6 +173,10 @@ pub fn find_duplicates(files: &[FileEntry]) -> Vec<DuplicateGroup> {
         }
         for (_h, paths) in by_hash {
             if paths.len() > 1 {
+                // Sort members so "keep the first" is deterministic across runs
+                // (HashMap iteration order is not).
+                let mut paths = paths;
+                paths.sort_unstable();
                 groups.push(DuplicateGroup {
                     wasted: size * (paths.len() as u64 - 1),
                     bytes: size,
@@ -177,8 +185,8 @@ pub fn find_duplicates(files: &[FileEntry]) -> Vec<DuplicateGroup> {
             }
         }
     }
-    // Biggest savings first
-    groups.sort_by_key(|g| std::cmp::Reverse(g.wasted));
+    // Biggest savings first; break ties by first path for a stable display.
+    groups.sort_by(|a, b| b.wasted.cmp(&a.wasted).then_with(|| a.paths.cmp(&b.paths)));
     groups
 }
 
@@ -213,7 +221,116 @@ pub fn find_git_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn find_large_files(workspace: &Workspace, top_n: usize) -> AppResult<Vec<LargeFileEntry>> {
+// ── Content search ──────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub path: String,
+    pub relative_path: String,
+    pub line_number: usize,
+    pub line: String,
+}
+
+/// Files larger than this are skipped: grepping a giant file stalls the
+/// blocking pool and is almost never what the user wants.
+const SEARCH_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// At most this many matching lines per file, so one hot file cannot crowd
+/// out every other result.
+const SEARCH_MAX_PER_FILE: usize = 5;
+
+/// Grep-like search over text file contents. Binary files (NUL byte in the
+/// first chunk) and oversize files are skipped. Results are ordered by path,
+/// and the walk stops once `max_results` is reached.
+pub fn search_content(
+    workspace: &Workspace,
+    query: &str,
+    max_results: usize,
+    excludes: &[String],
+) -> AppResult<Vec<SearchMatch>> {
+    let root = PathBuf::from(&workspace.path);
+    if !root.is_dir() {
+        return Err(AppError::Message(
+            "Workspace path is not a directory".into(),
+        ));
+    }
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    for entry in WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            // Content search never reads excluded files.
+            if e.depth() > 0 && privacy_excluded(excludes, e.path()) {
+                return false;
+            }
+            if e.file_type().is_dir() {
+                !skip_dir(&e.file_name().to_string_lossy())
+            } else {
+                true
+            }
+        })
+        .filter_map(|e| e.ok())
+    {
+        if out.len() >= max_results {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() == 0 || meta.len() > SEARCH_MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(raw) = fs::read(entry.path()) else {
+            continue;
+        };
+        // Binary heuristic: a NUL anywhere in the first 8KB.
+        if raw[..raw.len().min(8192)].contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let rel = entry
+            .path()
+            .strip_prefix(&root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .to_string();
+        let mut per_file = 0;
+        for (i, line) in text.lines().enumerate() {
+            if out.len() >= max_results || per_file >= SEARCH_MAX_PER_FILE {
+                break;
+            }
+            if line.to_lowercase().contains(&q) {
+                let trimmed = line.trim();
+                let excerpt: String = trimmed.chars().take(200).collect();
+                out.push(SearchMatch {
+                    path: entry.path().to_string_lossy().to_string(),
+                    relative_path: rel.clone(),
+                    line_number: i + 1,
+                    line: excerpt,
+                });
+                per_file += 1;
+            }
+        }
+    }
+    // Deterministic output: matches grouped by file, lines in order.
+    out.sort_by(|a, b| {
+        a.relative_path
+            .cmp(&b.relative_path)
+            .then(a.line_number.cmp(&b.line_number))
+    });
+    Ok(out)
+}
+
+pub fn find_large_files(
+    workspace: &Workspace,
+    top_n: usize,
+    excludes: &[String],
+) -> AppResult<Vec<LargeFileEntry>> {
     let root = PathBuf::from(&workspace.path);
     if !root.exists() {
         return Err(AppError::Message(format!(
@@ -226,6 +343,9 @@ pub fn find_large_files(workspace: &Workspace, top_n: usize) -> AppResult<Vec<La
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            if e.depth() > 0 && privacy_excluded(excludes, e.path()) {
+                return false;
+            }
             if e.file_type().is_dir() {
                 !skip_dir(&e.file_name().to_string_lossy())
             } else {
@@ -274,12 +394,16 @@ pub fn find_large_files(workspace: &Workspace, top_n: usize) -> AppResult<Vec<La
 pub fn move_to_review(workspace_path: &str, group: &[String]) -> AppResult<Vec<MoveRecord>> {
     let root = PathBuf::from(workspace_path);
     if !root.is_dir() {
-        return Err(AppError::Message("Workspace path is not a directory".into()));
+        return Err(AppError::Message(
+            "Workspace path is not a directory".into(),
+        ));
     }
     // Resolve symlinks so the containment check below is reliable.
     let root = root.canonicalize().unwrap_or(root);
     if group.len() < 2 {
-        return Err(AppError::Message("Group has fewer than 2 files — nothing to move".into()));
+        return Err(AppError::Message(
+            "Group has fewer than 2 files — nothing to move".into(),
+        ));
     }
 
     let review_dir = root.join("_DuplicatesReview");
@@ -288,9 +412,7 @@ pub fn move_to_review(workspace_path: &str, group: &[String]) -> AppResult<Vec<M
     // Path protection: refuse to touch anything outside the workspace.
     for path_str in group {
         let p = PathBuf::from(path_str);
-        let canonical = p
-            .canonicalize()
-            .unwrap_or_else(|_| p.clone());
+        let canonical = p.canonicalize().unwrap_or_else(|_| p.clone());
         if !canonical.starts_with(&root) {
             return Err(AppError::Message(format!(
                 "Refusing to move path outside workspace: {}",
@@ -301,43 +423,58 @@ pub fn move_to_review(workspace_path: &str, group: &[String]) -> AppResult<Vec<M
 
     let mut moves = Vec::new();
     let mut reserved: HashSet<PathBuf> = HashSet::new();
-    // Keep the first file, move the rest
-    for path_str in &group[1..] {
-        let src = PathBuf::from(path_str);
-        if !src.exists() {
-            continue;
-        }
-        let stem = src
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".into());
-        let ext = src
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-            .unwrap_or_default();
-
-        // Uniquify with a counter suffix (a.pdf, a-1.pdf, a-2.pdf, …)
-        let dest = {
-            let mut n = 0u32;
-            loop {
-                let name = if n == 0 {
-                    format!("{stem}{ext}")
-                } else {
-                    format!("{stem}-{n}{ext}")
-                };
-                let candidate = review_dir.join(&name);
-                if !candidate.exists() && !reserved.contains(&candidate) {
-                    break candidate;
-                }
-                n += 1;
+    // Keep the first file, move the rest. On any failure mid-way, roll the
+    // already-moved files back: the manifest is only written on success, so
+    // files parked in the review area without a manifest entry could never
+    // be restored to their origin.
+    let move_result = (|| -> AppResult<()> {
+        for path_str in &group[1..] {
+            let src = PathBuf::from(path_str);
+            if !src.exists() {
+                continue;
             }
-        };
-        reserved.insert(dest.clone());
-        move_file(&src, &dest)?;
-        moves.push(MoveRecord {
-            from: src.to_string_lossy().to_string(),
-            to: dest.to_string_lossy().to_string(),
-        });
+            let stem = src
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let ext = src
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                .unwrap_or_default();
+
+            // Uniquify with a counter suffix (a.pdf, a-1.pdf, a-2.pdf, …)
+            let dest = {
+                let mut n = 0u32;
+                loop {
+                    let name = if n == 0 {
+                        format!("{stem}{ext}")
+                    } else {
+                        format!("{stem}-{n}{ext}")
+                    };
+                    let candidate = review_dir.join(&name);
+                    if !candidate.exists() && !reserved.contains(&candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            };
+            reserved.insert(dest.clone());
+            move_file(&src, &dest)?;
+            moves.push(MoveRecord {
+                from: src.to_string_lossy().to_string(),
+                to: dest.to_string_lossy().to_string(),
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = move_result {
+        if let Err(rollback) = crate::rules::undo_moves(&moves) {
+            return Err(AppError::Message(format!(
+                "{e}; rolling back already-moved files failed too: {rollback}"
+            )));
+        }
+        return Err(e);
     }
     append_review_manifest(&review_dir, &moves)?;
     Ok(moves)
@@ -382,20 +519,14 @@ fn save_review_manifest(root: &Path, entries: &[ReviewEntry]) -> AppResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(entries)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    atomic_write(&path, &serde_json::to_string_pretty(entries)?)
 }
 
 fn append_review_manifest(review_dir: &Path, moves: &[MoveRecord]) -> AppResult<()> {
     if moves.is_empty() {
         return Ok(());
     }
-    let root = review_dir
-        .parent()
-        .unwrap_or(review_dir)
-        .to_path_buf();
+    let root = review_dir.parent().unwrap_or(review_dir).to_path_buf();
     let mut entries = load_review_manifest(&root);
     let now = chrono::Utc::now().to_rfc3339();
     for m in moves {
@@ -413,8 +544,13 @@ fn append_review_manifest(review_dir: &Path, moves: &[MoveRecord]) -> AppResult<
 pub fn list_review_items(workspace: &Workspace) -> AppResult<Vec<ReviewItem>> {
     let root = PathBuf::from(&workspace.path);
     if !root.is_dir() {
-        return Err(AppError::Message("Workspace path is not a directory".into()));
+        return Err(AppError::Message(
+            "Workspace path is not a directory".into(),
+        ));
     }
+    // Same canonical spelling the manifest is written with (move/restore/
+    // delete all canonicalize), so the join below matches on symlinked roots.
+    let root = root.canonicalize().unwrap_or(root);
     let review_dir = root.join("_DuplicatesReview");
     if !review_dir.is_dir() {
         return Ok(Vec::new());
@@ -437,6 +573,15 @@ pub fn list_review_items(workspace: &Workspace) -> AppResult<Vec<ReviewItem>> {
             continue;
         }
         let path = entry.path();
+        // The manifest is bookkeeping, never a review item (deleting it
+        // would orphan every origin record in the area).
+        if path
+            .file_name()
+            .map(|n| n == "_manifest.json")
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         let abs = path.to_string_lossy().to_string();
         let original_path = manifest.get(&abs).cloned();
@@ -541,11 +686,30 @@ pub fn delete_review_item(workspace: &Workspace, path: &str) -> AppResult<()> {
             "Refusing to delete path outside review area: {path}"
         )));
     }
+    // Defense in depth: the manifest must never be trashed from the UI.
+    if canonical
+        .file_name()
+        .map(|n| n == "_manifest.json")
+        .unwrap_or(false)
+    {
+        return Err(AppError::Message(
+            "The review manifest is bookkeeping and cannot be deleted".into(),
+        ));
+    }
     trash::delete(&src).map_err(|e| AppError::Message(format!("Trash failed: {e}")))?;
 
+    // Match like `restore_review_item` does (canonical OR exact string), so a
+    // lexically-different-but-equal path spelling still drops its entry.
     let mut entries = load_review_manifest(&root);
     let before = entries.len();
-    entries.retain(|e| e.moved_to != path);
+    entries.retain(|e| {
+        let matched = e.moved_to == path
+            || PathBuf::from(&e.moved_to)
+                .canonicalize()
+                .map(|c| c == canonical)
+                .unwrap_or(false);
+        !matched
+    });
     if entries.len() != before {
         save_review_manifest(&root, &entries)?;
     }
@@ -584,17 +748,17 @@ mod tests {
         touch(dir.path(), "c.txt", b"3");
         touch(dir.path(), "d.pdf", b"4");
 
-        let page1 = list_files(&ws, None, 2, 0).unwrap();
+        let page1 = list_files(&ws, None, 2, 0, &[]).unwrap();
         assert_eq!(page1.len(), 2);
         assert_eq!(page1[0].name, "a.txt");
         assert_eq!(page1[1].name, "b.txt");
 
-        let page2 = list_files(&ws, None, 2, 2).unwrap();
+        let page2 = list_files(&ws, None, 2, 2, &[]).unwrap();
         assert_eq!(page2.len(), 2);
         assert_eq!(page2[0].name, "c.txt");
         assert_eq!(page2[1].name, "d.pdf");
 
-        let filtered = list_files(&ws, Some("pdf"), 10, 0).unwrap();
+        let filtered = list_files(&ws, Some("pdf"), 10, 0, &[]).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "d.pdf");
     }
@@ -608,7 +772,7 @@ mod tests {
         touch(dir.path(), "node_modules/pkg/index.js", b"x");
         touch(dir.path(), ".venv/lib/x.py", b"x");
 
-        let files = list_files(&ws, None, 100, 0).unwrap();
+        let files = list_files(&ws, None, 100, 0, &[]).unwrap();
         assert_eq!(files.len(), 1, "only keep.txt should be listed");
         assert_eq!(files[0].name, "keep.txt");
     }
@@ -621,7 +785,7 @@ mod tests {
         let b = touch(dir.path(), "b.txt", b"same");
         touch(dir.path(), "c.txt", b"different");
 
-        let files = list_files(&ws, None, 100, 0).unwrap();
+        let files = list_files(&ws, None, 100, 0, &[]).unwrap();
         let groups = find_duplicates(&files);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].paths.len(), 2);
@@ -688,5 +852,106 @@ mod tests {
             .collect();
         assert!(names.contains(&"b.txt".to_string()));
         assert!(names.contains(&"b-1.txt".to_string()));
+    }
+
+    #[test]
+    fn test_list_review_items_hides_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace_for(dir.path());
+        let a = touch(dir.path(), "a.txt", b"same");
+        let b = touch(dir.path(), "b.txt", b"same");
+        move_to_review(
+            &ws.path,
+            &[
+                a.to_string_lossy().to_string(),
+                b.to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
+
+        let items = list_review_items(&ws).unwrap();
+        assert!(
+            items.iter().all(|i| i.name != "_manifest.json"),
+            "the manifest is bookkeeping and must never be listed"
+        );
+        // The real review file is still there, with its origin recorded.
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "b.txt");
+        assert!(items[0].original_path.is_some());
+
+        // Deleting the manifest through the delete path is refused too.
+        let manifest = dir.path().join("_DuplicatesReview/_manifest.json");
+        assert!(delete_review_item(&ws, &manifest.to_string_lossy()).is_err());
+        assert!(manifest.exists(), "manifest must survive");
+    }
+
+    #[test]
+    fn test_search_content_finds_matching_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace_for(dir.path());
+        touch(dir.path(), "notes.md", b"hello world\nrust is great\nbye");
+        touch(dir.path(), "sub/deep.txt", b"RUST again");
+        touch(dir.path(), "skip.bin", b"ru\0st");
+
+        let hits = search_content(&ws, "rust", 100, &[]).unwrap();
+        assert_eq!(hits.len(), 2, "binary file skipped, case-insensitive");
+        assert_eq!(hits[0].relative_path, "notes.md");
+        assert_eq!(hits[0].line_number, 2);
+        assert!(hits[0].line.contains("rust is great"));
+
+        assert!(search_content(&ws, "", 100, &[]).unwrap().is_empty());
+        assert!(search_content(&ws, "absent", 100, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_search_content_respects_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace_for(dir.path());
+        // 10 matching lines in one file → capped per file
+        let many = (0..10).map(|i| format!("hit {i}\n")).collect::<String>();
+        touch(dir.path(), "hot.txt", many.as_bytes());
+        let hits = search_content(&ws, "hit", 100, &[]).unwrap();
+        assert_eq!(hits.len(), SEARCH_MAX_PER_FILE);
+
+        // Global cap wins over per-file cap
+        touch(dir.path(), "other.txt", b"hit too");
+        let hits = search_content(&ws, "hit", 2, &[]).unwrap();
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn test_privacy_excludes_hide_files_from_listing_search_and_dupes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = workspace_for(dir.path());
+        touch(dir.path(), "normal.txt", b"secret-token");
+        touch(dir.path(), "private/diary.txt", b"secret-token");
+        touch(dir.path(), "bank.pem", b"secret-token");
+
+        let excludes = vec![
+            dir.path().join("private").to_string_lossy().to_string(),
+            "*.pem".to_string(),
+        ];
+
+        // Listing: excluded entries are invisible.
+        let files = list_files(&ws, None, 100, 0, &excludes).unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["normal.txt"]);
+
+        // Content search must not read excluded files (the token only
+        // survives inside them plus one control copy).
+        let hits = search_content(&ws, "secret-token", 100, &excludes).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].relative_path.ends_with("normal.txt"));
+
+        // Duplicate detection: a hidden .pem copy of normal.txt cannot form
+        // a group — excluded files are never hashed.
+        touch(dir.path(), "normal.txt", b"same-content");
+        touch(dir.path(), "copy2.pem", b"same-content");
+        let files = list_files(&ws, None, 100, 0, &excludes).unwrap();
+        let groups = find_duplicates(&files);
+        assert!(
+            groups.is_empty(),
+            "hidden copy must not group with normal.txt"
+        );
     }
 }

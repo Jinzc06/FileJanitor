@@ -34,6 +34,8 @@ export default function SettingsPanel({
   const [preset, setPreset] = useState("custom");
   const [testResult, setTestResult] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
+  const [excludes, setExcludes] = useState<string[]>([]);
+  const [pattern, setPattern] = useState("");
 
   const PRESETS: Record<string, { endpoint: string; model: string }> = {
     custom: { endpoint: "", model: "" },
@@ -68,10 +70,22 @@ export default function SettingsPanel({
     setTesting(true);
     setTestResult(null);
     try {
-      const msg = await invoke<string>("ai_test_connection");
+      // Test the CURRENT form values (no need to save first). An empty key
+      // with keyStored falls back to the keychain inside the backend, so
+      // "keep saved key" works while a freshly typed key is validated as-is.
+      const cfg: AiProviderConfig = { type: "llm", endpoint, api_key: apiKey, model };
+      const msg = await invoke<string>("ai_test_connection", { config: cfg });
       setTestResult(msg);
     } catch (e) {
-      setTestResult(`连接失败：${String(e)}`);
+      const raw = String(e);
+      let hint = "";
+      if (raw.includes("401")) {
+        hint =
+          "\n提示：401 = Key 未被服务端接受。检查 Key 是否完整（sk- 开头、无多余空格）、是否属于所选平台的账号；Ollama 本地服务无需 Key。";
+      } else if (raw.includes("error sending request") || raw.includes("timed out")) {
+        hint = "\n提示：无法连接端点。检查端点 URL 与网络（公司代理/防火墙也会拦截）。";
+      }
+      setTestResult(`连接失败：${raw}${hint}`);
     } finally {
       setTesting(false);
     }
@@ -95,12 +109,47 @@ export default function SettingsPanel({
       setProviderName(name);
     } catch (e) {
       console.error(e);
+      onNotify(`加载 AI 配置失败：${String(e)}`);
     }
-  }, [applyConfig]);
+  }, [applyConfig, onNotify]);
 
   useEffect(() => {
     loadConfig();
   }, [loadConfig]);
+
+  const loadExcludes = useCallback(async () => {
+    try {
+      setExcludes(await invoke<string[]>("get_privacy_excludes"));
+    } catch (e) {
+      console.error(e);
+      onNotify(`加载隐私排除列表失败：${String(e)}`);
+    }
+  }, [onNotify]);
+
+  useEffect(() => {
+    loadExcludes();
+  }, [loadExcludes]);
+
+  async function addExcludeEntries(entries: string[]) {
+    try {
+      setExcludes(await invoke<string[]>("add_privacy_exclude", { entries }));
+      onNotify("已加入隐私排除");
+    } catch (e) {
+      onNotify(String(e));
+    }
+  }
+
+  async function removeExclude(entry: string) {
+    try {
+      setExcludes(
+        await invoke<string[]>("set_privacy_excludes", {
+          excludes: excludes.filter((x) => x !== entry),
+        }),
+      );
+    } catch (e) {
+      onNotify(String(e));
+    }
+  }
 
   async function saveConfig(type: AiProviderConfig["type"]) {
     let cfg: AiProviderConfig;
@@ -120,6 +169,7 @@ export default function SettingsPanel({
       setProviderName(name);
     } catch (e) {
       console.error(e);
+      onNotify(`保存 AI 配置失败：${String(e)}`);
     }
   }
 
@@ -128,9 +178,10 @@ export default function SettingsPanel({
       await invoke("clear_llm_key");
       setKeyStored(false);
       setApiKey("");
-      onNotify("LLM API key cleared");
+      onNotify("已清除 LLM API Key");
     } catch (e) {
       console.error(e);
+      onNotify(`清除 API Key 失败：${String(e)}`);
     }
   }
 
@@ -226,6 +277,78 @@ export default function SettingsPanel({
               AI 分类结果会缓存在数据目录，重复整理不会重复计费。
             </p>
           </div>
+        )}
+      </div>
+
+      <div className="setting-group">
+        <h3>隐私保护</h3>
+        <p className="meta">
+          排除项对所有功能不可见：文件列表、整理、查重、统计、内容搜索、快照都会跳过它们；
+          文件名也不会发送给 AI。整理前可先在文件页勾选文件点「🔒 设为隐私」，或在此添加。
+          两种写法：以 / 开头 = 文件夹或文件的绝对路径（文件夹排除整棵子树）；
+          否则 = 文件名模式（* 任意字符、? 单个字符，如 <code>*.pem</code>、<code>*密码*</code>，大小写不敏感）。
+        </p>
+        <div className="row inline">
+          <button
+            className="small"
+            onClick={async () => {
+              const picked = await open({
+                directory: true,
+                multiple: false,
+                title: "选择要排除的文件夹（整棵子树不可见）",
+              });
+              if (!picked || Array.isArray(picked)) return;
+              await addExcludeEntries([picked]);
+            }}
+          >
+            添加文件夹…
+          </button>
+          <button
+            className="small"
+            onClick={async () => {
+              const picked = await open({
+                multiple: false,
+                title: "选择要排除的文件",
+              });
+              if (!picked || Array.isArray(picked)) return;
+              await addExcludeEntries([picked]);
+            }}
+          >
+            添加文件…
+          </button>
+          <input
+            value={pattern}
+            placeholder="文件名模式，如 *.key 或 *隐私*"
+            onChange={(e) => setPattern(e.target.value)}
+            style={{ flex: 1 }}
+          />
+          <button
+            className="small"
+            onClick={() => {
+              const p = pattern.trim();
+              if (!p) return;
+              addExcludeEntries([p]);
+              setPattern("");
+            }}
+          >
+            添加模式
+          </button>
+        </div>
+        {excludes.length === 0 ? (
+          <p className="empty">暂无排除项。</p>
+        ) : (
+          <ul className="list">
+            {excludes.map((e) => (
+              <li key={e} className="item">
+                <div className="row inline">
+                  <code>{e}</code>
+                  <button className="danger small" onClick={() => removeExclude(e)}>
+                    移除
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
         )}
       </div>
 

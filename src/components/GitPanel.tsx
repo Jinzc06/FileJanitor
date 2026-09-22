@@ -76,14 +76,14 @@ export default function GitPanel({
             </div>
           )}
 
-          <pre className="code">{st.porcelain || "(clean)"}</pre>
+          <pre className="code">{st.porcelain || "（无变更）"}</pre>
 
           {diffContent && (
             <pre className="code diff-view">{diffContent}</pre>
           )}
 
           <label className="block">
-            Commit message
+            提交信息（Commit message）
             <textarea
               value={commitMsg}
               onChange={(e) => onCommitMsgChange(e.target.value)}

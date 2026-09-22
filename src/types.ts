@@ -20,6 +20,8 @@ export type OrganizePlanItem = {
   from: string;
   to: string;
   reason: string;
+  /** 源文件位于 Git 工作树内，移动会改变仓库工作树 */
+  in_git?: boolean;
 };
 
 export type OrganizePlan = { items: OrganizePlanItem[]; note?: string | null };
@@ -31,6 +33,14 @@ export type OrganizeRule = {
 };
 
 export type RulesInfo = { custom: boolean; rules: OrganizeRule[] };
+
+/** 从示例文件夹学习到的整理风格（本地统计，未保存前不生效） */
+export type LearnedRules = {
+  rules: OrganizeRule[];
+  files_scanned: number;
+  files_with_target: number;
+  report: string;
+};
 
 export type SnapshotMeta = {
   id: string;
@@ -56,6 +66,10 @@ export type UndoEntry = {
   id: string;
   kind: string;
   workspace_id: string | null;
+  /** 记录时的工作区名称（移除工作区后仍可显示） */
+  workspace_name?: string | null;
+  /** 记录时的工作区根路径（移除工作区后的撤销边界） */
+  workspace_path?: string | null;
   created_at: string;
   moves: { from: string; to: string }[];
 };
@@ -74,6 +88,15 @@ export type DuplicateGroup = {
   bytes: number;
   wasted: number;
 };
+
+export type SearchMatch = {
+  path: string;
+  relative_path: string;
+  line_number: number;
+  line: string;
+};
+
+export type SearchMode = "name" | "content";
 
 export type RenameSpec = {
   find: string;

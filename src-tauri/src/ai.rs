@@ -36,6 +36,13 @@ pub trait AiProvider: Send + Sync {
     /// Classify many files in one call. The default implementation falls back
     /// to per-file `classify_file`; remote providers override with a batched
     /// request to save round-trips.
+    ///
+    /// Answer encoding for caching (see `classify_with_cache`):
+    /// - `Some(category)` — a real answer worth persisting;
+    /// - `Some("unknown")` — the provider really answered but could not
+    ///   classify (safe to negative-cache);
+    /// - `None` — the provider could not answer at all (transport failure);
+    ///   callers must NOT persist this.
     fn classify_batch(&self, files: &[(String, String, u64)]) -> Vec<Option<String>> {
         files
             .iter()
@@ -59,6 +66,17 @@ pub trait AiProvider: Send + Sync {
 
 // ── Heuristic provider (local, zero-dependency) ─────────────────
 
+/// Append the `/_large` hint when a file is huge. Applied uniformly to every
+/// provider's result so the persisted cache (which stores base categories
+/// only) can never go stale on size, and heuristic/LLM behave identically.
+fn with_size_hint(category: String, size: u64) -> String {
+    if size > 100 * 1024 * 1024 && !category.ends_with("/_large") {
+        format!("{category}/_large")
+    } else {
+        category
+    }
+}
+
 pub struct HeuristicProvider;
 
 impl AiProvider for HeuristicProvider {
@@ -71,8 +89,7 @@ impl AiProvider for HeuristicProvider {
             return "chore: update".into();
         }
 
-        let mut by_ext: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
+        let mut by_ext: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for f in changed_files {
             let ext = std::path::Path::new(f)
                 .extension()
@@ -81,10 +98,7 @@ impl AiProvider for HeuristicProvider {
             *by_ext.entry(ext).or_default() += 1;
         }
 
-        let (top_ext, _) = by_ext
-            .iter()
-            .max_by_key(|(_, c)| *c)
-            .unwrap_or((&"", &0));
+        let (top_ext, _) = by_ext.iter().max_by_key(|(_, c)| *c).unwrap_or((&"", &0));
 
         let scope = match *top_ext {
             "rs" => "rust",
@@ -98,13 +112,13 @@ impl AiProvider for HeuristicProvider {
             other => other,
         };
 
-        let added = changed_files
-            .iter()
-            .filter(|f| !f.contains("->"))
-            .count();
+        let added = changed_files.iter().filter(|f| !f.contains("->")).count();
 
         let summary = if added == 1 {
-            let name = changed_files[0].rsplit('/').next().unwrap_or(&changed_files[0]);
+            let name = changed_files[0]
+                .rsplit('/')
+                .next()
+                .unwrap_or(&changed_files[0]);
             format!("update {}", name)
         } else if changed_files.len() == added {
             format!("update {} files", changed_files.len())
@@ -117,11 +131,7 @@ impl AiProvider for HeuristicProvider {
 
     fn classify_file(&self, file_name: &str, extension: &str, size: u64) -> Option<String> {
         let cat = crate::categories::category_for(extension, file_name)?;
-        Some(if size > 100 * 1024 * 1024 {
-            format!("{cat}/_large")
-        } else {
-            cat.to_string()
-        })
+        Some(with_size_hint(cat.to_string(), size))
     }
 }
 
@@ -176,7 +186,7 @@ impl AiProvider for LlmProvider {
 
         match self.chat(&prompt, 100) {
             Ok(cat) if !cat.trim().is_empty() && cat.trim().to_lowercase() != "unknown" => {
-                sanitize_category_path(&cat)
+                sanitize_category_path(&cat).map(|c| canonical_category(&c))
             }
             _ => {
                 // fallback to heuristic
@@ -190,51 +200,71 @@ impl AiProvider for LlmProvider {
             return Vec::new();
         }
 
-        // Ask for a JSON array of categories, one per file, in order.
+        // A single fixed token cap truncated any batch larger than ~100
+        // files mid-JSON, silently degrading the WHOLE batch to heuristics.
+        // Ask in chunks instead, with a reply budget sized to the chunk.
+        const CHUNK_SIZE: usize = 60;
         let known = crate::categories::TABLE
             .iter()
             .map(|c| c.target)
             .collect::<Vec<_>>()
             .join(", ");
-        let mut list = String::new();
-        for (i, (name, _ext, _size)) in files.iter().enumerate() {
-            list.push_str(&format!("{}. {}\n", i + 1, name));
-        }
-        let prompt = format!(
-            "You are a file-categorization assistant. Classify each file into one of these folders:\n\
-             {known}\n\n\
-             Files:\n{list}\n\
-             Reply with ONLY a JSON array of category strings in the same order, \
-             e.g. [\"Docs/PDF\",\"Docs/Word\"]. Use \"unknown\" if unsure."
-        );
 
-        let parsed = self.chat(&prompt, 800).ok().and_then(|raw| {
-            // Tolerate code fences and prose around the JSON array.
-            let start = raw.find('[')?;
-            let end = raw.rfind(']')?;
-            let slice = &raw[start..=end];
-            serde_json::from_str::<Vec<String>>(slice).ok()
-        });
-
-        match parsed {
-            Some(cats) => {
-                let mut out = Vec::with_capacity(files.len());
-                for (i, (name, ext, size)) in files.iter().enumerate() {
-                    let cat = cats
-                        .get(i)
-                        .map(|c| c.trim().to_lowercase())
-                        .filter(|c| c != "unknown")
-                        .and_then(|c| sanitize_category_path(&c))
-                        .or_else(|| HeuristicProvider.classify_file(name, ext, *size));
-                    out.push(cat);
-                }
-                out
+        let mut out = Vec::with_capacity(files.len());
+        for chunk in files.chunks(CHUNK_SIZE) {
+            let mut list = String::new();
+            for (i, (name, _ext, _size)) in chunk.iter().enumerate() {
+                list.push_str(&format!("{}. {}\n", i + 1, name));
             }
-            None => files
-                .iter()
-                .map(|(n, e, s)| HeuristicProvider.classify_file(n, e, *s))
-                .collect(),
+            let prompt = format!(
+                "You are a file-categorization assistant. Classify each file into one of these folders:\n\
+                 {known}\n\n\
+                 Files:\n{list}\n\
+                 Reply with ONLY a JSON array of category strings in the same order, \
+                 e.g. [\"Docs/PDF\",\"Docs/Word\"]. Use \"unknown\" if unsure."
+            );
+            // ~1 category string ≈ 8 reply tokens; the budget scales with the
+            // chunk so the JSON array can never be cut off mid-element.
+            let max_tokens = (200 + chunk.len() * 16).min(4000) as u32;
+
+            let parsed = self.chat(&prompt, max_tokens).ok().and_then(|raw| {
+                // Tolerate code fences and prose around the JSON array.
+                let start = raw.find('[')?;
+                let end = raw.rfind(']')?;
+                let slice = &raw[start..=end];
+                serde_json::from_str::<Vec<String>>(slice).ok()
+            });
+
+            match parsed {
+                Some(cats) => {
+                    for (i, (_name, _ext, _size)) in chunk.iter().enumerate() {
+                        // Keep the model's casing: known categories are
+                        // normalized to the canonical table entry
+                        // ("docs/pdf" → "Docs/PDF") so LLM and rule channels
+                        // file into the same folders.
+                        let cat = cats
+                            .get(i)
+                            .map(|c| c.trim())
+                            .filter(|c| !c.eq_ignore_ascii_case("unknown"))
+                            .and_then(sanitize_category_path)
+                            .map(|c| canonical_category(&c));
+                        // "unknown" or an unusable reply is a REAL negative
+                        // answer (the model saw the file): sentinel it so the
+                        // cache layer can negative-cache it, as opposed to
+                        // None below which means transport failure.
+                        out.push(cat.or_else(|| Some("unknown".into())));
+                    }
+                }
+                None => {
+                    // This chunk failed (network, parse, …). Report "no
+                    // answer" per file: the cache layer falls back to local
+                    // heuristics for this call only and persists nothing,
+                    // so a transient outage can never pin wrong categories.
+                    out.extend((0..chunk.len()).map(|_| None));
+                }
+            }
         }
+        out
     }
 
     fn cacheable(&self) -> bool {
@@ -245,7 +275,9 @@ impl AiProvider for LlmProvider {
         match self.chat("Reply with exactly: OK", 8) {
             Ok(msg) => Ok(format!(
                 "Connected to {} (model: {}) — responded \"{}\"",
-                self.endpoint, self.model, msg.trim()
+                self.endpoint,
+                self.model,
+                msg.trim()
             )),
             Err(e) => Err(e),
         }
@@ -254,13 +286,28 @@ impl AiProvider for LlmProvider {
 
 impl LlmProvider {
     fn chat(&self, prompt: &str, max_tokens: u32) -> Result<String, String> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("tokio: {e}"))?;
+        // One shared runtime for all LLM calls. Building a fresh runtime per
+        // request costs thread spawns on every classification batch.
+        static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+        let rt = RUNTIME
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("tokio: {e}"))
+            })
+            .as_ref()
+            .map_err(|e| e.clone())?;
 
         rt.block_on(async {
-            let client = reqwest::Client::new();
+            // Bounded timeouts: a hung endpoint must not occupy the blocking
+            // worker indefinitely (there is no retry — failures fall back).
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|e| format!("reqwest client: {e}"))?;
             let body = serde_json::json!({
                 "model": self.model,
                 "messages": [
@@ -318,6 +365,19 @@ pub fn sanitize_category_path(raw: &str) -> Option<String> {
     Some(s)
 }
 
+/// Map a sanitized category onto the canonical `categories::TABLE` entry
+/// when it matches case-insensitively ("docs/pdf" → "Docs/PDF"), so the
+/// LLM channel and the rule channel organize into the same folders.
+/// Unknown-but-valid categories keep their original casing.
+fn canonical_category(sanitized: &str) -> String {
+    for rule in crate::categories::TABLE.iter() {
+        if rule.target.eq_ignore_ascii_case(sanitized) {
+            return rule.target.to_string();
+        }
+    }
+    sanitized.to_string()
+}
+
 // ── Persistent classification cache ─────────────────────────────
 //
 // Remote providers cost money and latency per call. Classifications are
@@ -368,14 +428,10 @@ fn load_cache_from_disk() -> AiCache {
 
 fn flush_cache(cache: &AiCache) {
     let Ok(path) = cache_path() else { return };
-    let tmp = path.with_extension("json.tmp");
-    if serde_json::to_string_pretty(&cache.map)
-        .ok()
-        .and_then(|raw| std::fs::write(&tmp, raw).ok())
-        .is_some()
-    {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let Ok(raw) = serde_json::to_string_pretty(&cache.map) else {
+        return;
+    };
+    let _ = crate::config::atomic_write(&path, &raw);
 }
 
 fn cache_key(name: &str, ext: &str) -> String {
@@ -384,6 +440,13 @@ fn cache_key(name: &str, ext: &str) -> String {
 
 /// Classify files through the persistent cache: hits are returned instantly,
 /// misses go to the provider in one batch, and new answers are persisted.
+///
+/// Only real provider answers are persisted (including the "unknown"
+/// negative); `None` answers (transport failures) get a local heuristic
+/// bail-out for the current call and are never written to disk.
+///
+/// The global cache lock is only held for map reads/writes — never across
+/// the provider call, so a slow network request cannot stall other callers.
 pub fn classify_with_cache(
     provider: &dyn AiProvider,
     files: &[(String, String, u64)],
@@ -392,19 +455,28 @@ pub fn classify_with_cache(
         return provider.classify_batch(files);
     }
 
-    let mut cache = ai_cache();
+    let heuristic_answer =
+        |f: &(String, String, u64)| HeuristicProvider.classify_file(&f.0, &f.1, f.2);
+
     let mut out = Vec::with_capacity(files.len());
     let mut misses: Vec<(String, String, u64)> = Vec::new();
     let mut miss_idx: Vec<usize> = Vec::new();
 
-    for (i, (name, ext, size)) in files.iter().enumerate() {
-        let key = cache_key(name, ext);
-        if let Some(cat) = cache.map.get(&key) {
-            out.push(if cat == "unknown" { None } else { Some(cat.clone()) });
-        } else {
-            out.push(None);
-            misses.push((name.clone(), ext.clone(), *size));
-            miss_idx.push(i);
+    {
+        let cache = ai_cache();
+        for (i, file) in files.iter().enumerate() {
+            let key = cache_key(&file.0, &file.1);
+            if let Some(cat) = cache.map.get(&key) {
+                if cat == "unknown" {
+                    out.push(heuristic_answer(file));
+                } else {
+                    out.push(Some(with_size_hint(cat.clone(), file.2)));
+                }
+            } else {
+                out.push(None);
+                misses.push(file.clone());
+                miss_idx.push(i);
+            }
         }
     }
 
@@ -412,18 +484,39 @@ pub fn classify_with_cache(
         return out;
     }
 
-    // Ask the provider once for all misses, then fill the cache.
+    // Ask the provider once for all misses (lock released), then fill the
+    // cache (base categories only; the size hint is re-applied per call).
     let results = provider.classify_batch(&misses);
+
+    let mut cache = ai_cache();
     let mut changed = false;
     for (res, idx) in results.into_iter().zip(miss_idx.into_iter()) {
-        let key = cache_key(&files[idx].0, &files[idx].1);
-        let stored = res.clone().unwrap_or_else(|| "unknown".into());
-        if !cache.map.contains_key(&key) {
-            cache.map.insert(key.clone(), stored);
-            cache.order.push_back(key);
-            changed = true;
+        let file = &files[idx];
+        let key = cache_key(&file.0, &file.1);
+        match res {
+            Some(cat) if cat == "unknown" => {
+                if !cache.map.contains_key(&key) {
+                    cache.map.insert(key.clone(), "unknown".into());
+                    cache.order.push_back(key);
+                    changed = true;
+                }
+                out[idx] = heuristic_answer(file);
+            }
+            Some(cat) => {
+                if !cache.map.contains_key(&key) {
+                    cache.map.insert(key.clone(), cat.clone());
+                    cache.order.push_back(key);
+                    changed = true;
+                }
+                out[idx] = Some(with_size_hint(cat, file.2));
+            }
+            None => {
+                // Provider could not answer (network, …). Never persist —
+                // otherwise one transient outage would pin the heuristic
+                // answer for these names forever.
+                out[idx] = heuristic_answer(file);
+            }
         }
-        out[idx] = res;
     }
     // Trim the oldest entries when the cache grows too large.
     while cache.order.len() > AI_CACHE_MAX {
@@ -485,7 +578,10 @@ mod tests {
     fn test_heuristic_classify_matches_categories() {
         let p = HeuristicProvider;
         assert_eq!(p.classify_file("a.pdf", "pdf", 10), Some("Docs/PDF".into()));
-        assert_eq!(p.classify_file("a.csv", "csv", 10), Some("Docs/Sheets".into()));
+        assert_eq!(
+            p.classify_file("a.csv", "csv", 10),
+            Some("Docs/Sheets".into())
+        );
         assert_eq!(
             p.classify_file("main.py", "py", 10),
             Some("Code/Python".into())
@@ -529,14 +625,26 @@ mod tests {
             ("c.zzz".to_string(), "zzz".to_string(), 5u64),
         ];
         let out = p.classify_batch(&files);
-        assert_eq!(out, vec![Some("Docs/PDF".into()), Some("Code/Python".into()), None]);
+        assert_eq!(
+            out,
+            vec![Some("Docs/PDF".into()), Some("Code/Python".into()), None]
+        );
     }
 
     #[test]
     fn test_sanitize_category_path() {
-        assert_eq!(sanitize_category_path(" Docs/PDF "), Some("Docs/PDF".into()));
-        assert_eq!(sanitize_category_path("/Docs/PDF/"), Some("Docs/PDF".into()));
-        assert_eq!(sanitize_category_path("Docs/My Notes"), Some("Docs/My Notes".into()));
+        assert_eq!(
+            sanitize_category_path(" Docs/PDF "),
+            Some("Docs/PDF".into())
+        );
+        assert_eq!(
+            sanitize_category_path("/Docs/PDF/"),
+            Some("Docs/PDF".into())
+        );
+        assert_eq!(
+            sanitize_category_path("Docs/My Notes"),
+            Some("Docs/My Notes".into())
+        );
         // malicious / broken inputs are rejected
         assert_eq!(sanitize_category_path("../etc/passwd"), None);
         assert_eq!(sanitize_category_path("~/home"), None);
@@ -548,6 +656,15 @@ mod tests {
     }
 
     #[test]
+    fn test_canonical_category_normalizes_case() {
+        assert_eq!(canonical_category("docs/pdf"), "Docs/PDF");
+        assert_eq!(canonical_category("DOCS/PDF"), "Docs/PDF");
+        assert_eq!(canonical_category("Code/Python"), "Code/Python");
+        // Unknown-but-valid categories keep their casing
+        assert_eq!(canonical_category("Custom/XYZ"), "Custom/XYZ");
+    }
+
+    #[test]
     fn test_cache_roundtrip_with_fake_provider() {
         // Isolated data dir so the real user cache is never touched.
         let _g = crate::config::TEST_DATA_LOCK
@@ -555,7 +672,12 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         std::env::set_var("FILEJANITOR_DATA_DIR", tmp.path());
-        AI_CACHE.get_or_init(|| Mutex::new(AiCache { map: HashMap::new(), order: VecDeque::new() }));
+        AI_CACHE.get_or_init(|| {
+            Mutex::new(AiCache {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+            })
+        });
 
         struct FakeLlm;
         impl AiProvider for FakeLlm {
@@ -573,7 +695,10 @@ mod tests {
                 }
             }
             fn classify_batch(&self, files: &[(String, String, u64)]) -> Vec<Option<String>> {
-                files.iter().map(|(n, e, _)| self.classify_file(n, e, 0)).collect()
+                files
+                    .iter()
+                    .map(|(n, e, _)| self.classify_file(n, e, 0))
+                    .collect()
             }
             fn cacheable(&self) -> bool {
                 true
@@ -586,7 +711,10 @@ mod tests {
             ("b.pdf".to_string(), "pdf".to_string(), 2u64),
         ];
         let first = classify_with_cache(&provider, &files);
-        assert_eq!(first, vec![Some("Docs/PDF".into()), Some("Docs/PDF".into())]);
+        assert_eq!(
+            first,
+            vec![Some("Docs/PDF".into()), Some("Docs/PDF".into())]
+        );
 
         // Cache file should now exist on disk
         let path = cache_path().unwrap();

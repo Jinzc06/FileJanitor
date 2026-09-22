@@ -30,27 +30,33 @@ fn handle() -> &'static Mutex<Option<WatchHandle>> {
 /// registered workspaces, and spawns the debounce/emit loop.
 pub fn init(app: AppHandle) {
     let (tx, rx) = std::sync::mpsc::channel::<notify::Event>();
-    let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res {
-            // Ignore pure metadata churn inside our own bookkeeping dirs
-            let _ = tx.send(ev);
+    let mut watcher =
+        match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res {
+                let _ = tx.send(ev);
+            }
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("[filejanitor] watcher init failed: {e}");
+                return;
+            }
+        };
+
+    let watched: Vec<std::path::PathBuf> = match crate::config::load_config() {
+        Ok(cfg) => {
+            for ws in &cfg.workspaces {
+                let _ = watcher.watch(Path::new(&ws.path), RecursiveMode::Recursive);
+            }
+            cfg.workspaces
+                .iter()
+                .map(|w| std::path::PathBuf::from(&w.path))
+                .collect()
         }
-    }) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("[filejanitor] watcher init failed: {e}");
-            return;
-        }
+        Err(_) => Vec::new(),
     };
 
-    if let Ok(cfg) = crate::config::load_config() {
-        for ws in &cfg.workspaces {
-            let _ = watcher.watch(Path::new(&ws.path), RecursiveMode::Recursive);
-        }
-    }
-
     let mut guard = handle().lock().unwrap_or_else(|p| p.into_inner());
-    let watched: Vec<std::path::PathBuf> = cfg_workspace_paths();
     *guard = Some(WatchHandle { watcher, watched });
     drop(guard);
 
@@ -90,14 +96,27 @@ pub fn sync() {
     }
 }
 
+/// Is this event path inside one of our own bookkeeping dirs? Churn there
+/// (undo staging, review manifest writes, trash moves) is the app reacting
+/// to its own operations — refreshing on it would just echo ourselves.
+fn is_bookkeeping(paths: &[std::path::PathBuf]) -> bool {
+    paths.iter().all(|p| {
+        p.components()
+            .any(|c| c.as_os_str() == ".filejanitor" || c.as_os_str() == "_DuplicatesReview")
+    })
+}
+
 /// Consume watcher events; when the stream goes quiet for DEBOUNCE, emit a
 /// single `fs-changed` event so the frontend refreshes once per burst.
+/// Events purely inside our own bookkeeping dirs never count as pending.
 fn debounce_loop(rx: Receiver<notify::Event>, app: AppHandle) {
     let mut pending = false;
     loop {
         match rx.recv_timeout(DEBOUNCE) {
-            Ok(_ev) => {
-                pending = true;
+            Ok(ev) => {
+                if !is_bookkeeping(&ev.paths) {
+                    pending = true;
+                }
             }
             Err(RecvTimeoutError::Timeout) if pending => {
                 pending = false;

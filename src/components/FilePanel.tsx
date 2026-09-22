@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   DuplicateGroup,
   FileEntry,
   FilePreview,
   LargeFileEntry,
   RenameSpec,
+  SearchMatch,
+  SearchMode,
 } from "../types";
 import { formatSize } from "../types";
 
@@ -20,7 +22,10 @@ interface FilePanelProps {
   preview: FilePreview | null;
   previewPath: string | null;
   searchFocusTick: number;
+  searchMode: SearchMode;
+  contentResults: SearchMatch[];
   onQueryChange: (q: string) => void;
+  onSearchModeChange: (m: SearchMode) => void;
   onRefresh: () => void;
   onLoadMore: () => void;
   onToggleSelect: (path: string) => void;
@@ -29,12 +34,14 @@ interface FilePanelProps {
   onScanDuplicates: () => void;
   onScanLargeFiles: () => void;
   onMoveToReview: (group: string[]) => void;
+  onMoveSelected: () => void;
   onPreviewFile: (path: string) => void;
   onClosePreview: () => void;
   onRevealFile: (path: string) => void;
   onOpenFile: (path: string) => void;
   onTrashSelected: () => void;
   onPreviewRename: (paths: string[], spec: RenameSpec) => void;
+  onAddPrivacy: () => void;
 }
 
 type SortKey = "name" | "size" | "modified";
@@ -59,7 +66,10 @@ export default function FilePanel({
   preview,
   previewPath,
   searchFocusTick,
+  searchMode,
+  contentResults,
   onQueryChange,
+  onSearchModeChange,
   onRefresh,
   onLoadMore,
   onToggleSelect,
@@ -68,16 +78,20 @@ export default function FilePanel({
   onScanDuplicates,
   onScanLargeFiles,
   onMoveToReview,
+  onMoveSelected,
   onPreviewFile,
   onClosePreview,
   onRevealFile,
   onOpenFile,
   onTrashSelected,
   onPreviewRename,
+  onAddPrivacy,
 }: FilePanelProps) {
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
   const [showRename, setShowRename] = useState(false);
+  // Which member of each duplicate group to keep (rest go to review).
+  const [keep, setKeep] = useState<Record<number, string>>({});
   const [renameSpec, setRenameSpec] = useState<RenameSpec>({
     find: "",
     replace: "",
@@ -87,6 +101,11 @@ export default function FilePanel({
     start: 1,
   });
   const searchRef = useRef<HTMLInputElement>(null);
+
+  // New duplicate scan → reset keep choices
+  useEffect(() => {
+    setKeep({});
+  }, [duplicates]);
 
   // ⌘/Ctrl+F focus
   useEffect(() => {
@@ -102,26 +121,48 @@ export default function FilePanel({
     }
   }
 
-  const sorted = [...files].sort((a, b) => {
-    let cmp = 0;
-    if (sortKey === "name") cmp = a.relative_path.localeCompare(b.relative_path);
-    else if (sortKey === "size") cmp = (a.is_dir ? -1 : a.size) - (b.is_dir ? -1 : b.size);
-    else cmp = a.modified_ms - b.modified_ms;
-    return sortDir === "asc" ? cmp : -cmp;
-  });
+  // Memoized: this component re-renders on any of its ~30 props, and the
+  // sort copies + re-orders the whole (possibly multi-page) list each time.
+  const sorted = useMemo(
+    () =>
+      [...files].sort((a, b) => {
+        let cmp = 0;
+        if (sortKey === "name") cmp = a.relative_path.localeCompare(b.relative_path);
+        else if (sortKey === "size") cmp = (a.is_dir ? -1 : a.size) - (b.is_dir ? -1 : b.size);
+        else cmp = a.modified_ms - b.modified_ms;
+        return sortDir === "asc" ? cmp : -cmp;
+      }),
+    [files, sortKey, sortDir],
+  );
 
   const selectedCount = selectedFiles.size;
   const arrow = (key: SortKey) => (sortKey === key ? (sortDir === "asc" ? " ↑" : " ↓") : "");
 
   return (
     <section className="panel">
-      <div className="row">
+      <div className="row toolbar">
         <input
           ref={searchRef}
-          placeholder="搜索文件名…（⌘F）"
+          placeholder={
+            searchMode === "name" ? "搜索文件名…（⌘F）" : "搜索文件内容…（⌘F）"
+          }
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
         />
+        <div className="search-mode" role="group" aria-label="搜索模式">
+          <button
+            className={searchMode === "name" ? "seg active" : "seg"}
+            onClick={() => onSearchModeChange("name")}
+          >
+            文件名
+          </button>
+          <button
+            className={searchMode === "content" ? "seg active" : "seg"}
+            onClick={() => onSearchModeChange("content")}
+          >
+            内容
+          </button>
+        </div>
         <button onClick={onRefresh} disabled={!!busy}>
           刷新
         </button>
@@ -137,15 +178,30 @@ export default function FilePanel({
         <button onClick={onScanLargeFiles} disabled={!!busy}>
           大文件
         </button>
+        <button onClick={() => setShowRename((v) => !v)} title="批量重命名所选文件">
+          {showRename ? "收起重命名" : "批量重命名"}
+        </button>
+        <button
+          onClick={onMoveSelected}
+          disabled={selectedCount === 0 || !!busy}
+          title="把勾选文件移动到工作区内的某个文件夹"
+        >
+          移动到…（{selectedCount}）
+        </button>
+        <button
+          className="secondary"
+          onClick={onAddPrivacy}
+          disabled={selectedCount === 0 || !!busy}
+          title="把勾选文件加入隐私排除：不再显示、不读取、不整理、不外发给 AI"
+        >
+          🔒 设为隐私（{selectedCount}）
+        </button>
         <button
           className="danger"
           onClick={onTrashSelected}
           disabled={selectedCount === 0 || !!busy}
         >
           移到废纸篓（{selectedCount}）
-        </button>
-        <button onClick={() => setShowRename((v) => !v)} title="批量重命名所选文件">
-          {showRename ? "收起重命名" : "批量重命名"}
         </button>
       </div>
 
@@ -192,7 +248,36 @@ export default function FilePanel({
         </div>
       )}
       {!activeName && <p className="empty">先选择一个工作区</p>}
-      <div className="table-wrap">
+      {searchMode === "content" ? (
+        <div className="content-results">
+          {!query.trim() ? (
+            <p className="empty">输入关键词，搜索工作区内文本文件的内容（自动跳过二进制与超大文件）。</p>
+          ) : contentResults.length === 0 ? (
+            <p className="empty">{busy ? "搜索中…" : "没有匹配的内容。"}</p>
+          ) : (
+            <ul className="list">
+              {contentResults.map((m, i) => (
+                <li key={`${m.path}:${m.line_number}:${i}`} className="item col">
+                  <div className="row inline match-head">
+                    <code>
+                      {m.relative_path}:{m.line_number}
+                    </code>
+                    <button className="tiny" onClick={() => onPreviewFile(m.path)}>
+                      预览
+                    </button>
+                    <button className="tiny" onClick={() => onOpenFile(m.path)}>
+                      打开
+                    </button>
+                  </div>
+                  <span className="match-line">{m.line}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="table-wrap">
         <table>
           <thead>
             <tr>
@@ -218,7 +303,15 @@ export default function FilePanel({
           </thead>
           <tbody>
             {sorted.map((f) => (
-              <tr key={f.path} className={f.path === previewPath ? "row-active" : ""}>
+              <tr
+                key={f.path}
+                className={
+                  (f.path === previewPath ? "row-active" : "") +
+                  (f.is_dir ? "" : " row-openable")
+                }
+                title={f.is_dir ? undefined : "双击以默认应用打开"}
+                onDoubleClick={f.is_dir ? undefined : () => onOpenFile(f.path)}
+              >
                 <td>
                   {!f.is_dir && (
                     <input
@@ -265,6 +358,8 @@ export default function FilePanel({
           </button>
         )}
       </div>
+        </>
+      )}
 
       {preview && (
         <div className="preview-box">
@@ -295,20 +390,51 @@ export default function FilePanel({
               共可释放 {formatSize(duplicates.reduce((s, g) => s + g.wasted, 0))}
             </span>
           </h3>
-          {duplicates.slice(0, 10).map((g, i) => (
-            <div key={i} className="dupe-group">
-              <pre>{g.paths.join("\n")}</pre>
-              <div className="row inline">
-                <em className="muted">
-                  {g.paths.length} 份 × {formatSize(g.bytes)}，可释放{" "}
-                  {formatSize(g.wasted)}
-                </em>
-                <button className="small" onClick={() => onMoveToReview(g.paths)}>
-                  移到复核区
-                </button>
+          {duplicates.map((g, i) => {
+            const keepPath = keep[i] ?? g.paths[0];
+            return (
+              <div key={i} className="dupe-group">
+                <div className="dupe-paths">
+                  {g.paths.map((p) => (
+                    <label
+                      key={p}
+                      className={
+                        p === keepPath ? "dupe-path keep" : "dupe-path"
+                      }
+                    >
+                      <input
+                        type="radio"
+                        name={`keep-${i}`}
+                        checked={p === keepPath}
+                        onChange={() =>
+                          setKeep((prev) => ({ ...prev, [i]: p }))
+                        }
+                      />
+                      <code>{p}</code>
+                      {p === keepPath && <em className="keep-badge">保留</em>}
+                    </label>
+                  ))}
+                </div>
+                <div className="row inline">
+                  <em className="muted">
+                    {g.paths.length} 份 × {formatSize(g.bytes)}，可释放{" "}
+                    {formatSize(g.wasted)}
+                  </em>
+                  <button
+                    className="small"
+                    onClick={() =>
+                      onMoveToReview([
+                        keepPath,
+                        ...g.paths.filter((p) => p !== keepPath),
+                      ])
+                    }
+                  >
+                    保留所选，其余移到复核区
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

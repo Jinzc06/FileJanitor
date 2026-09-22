@@ -18,7 +18,9 @@ export default function VersionsPanel({
   return (
     <section className="panel">
       <div className="row">
-        <button onClick={onRefresh}>刷新快照</button>
+        <button className="secondary" onClick={onRefresh}>
+          刷新快照
+        </button>
         <button onClick={onCreateFromSelected}>从文件页所选创建</button>
       </div>
       <ul className="list">

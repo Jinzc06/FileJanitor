@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#818cf8"/>
+      <stop offset="0.55" stop-color="#4f46e5"/>
+      <stop offset="1" stop-color="#3730a3"/>
+    </linearGradient>
+    <radialGradient id="sheen" cx="0.28" cy="0.12" r="0.95">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e8edff"/>
+    </linearGradient>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#1e1b4b" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- App icon body -->
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="url(#bg)"/>
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="url(#sheen)"/>
+
+  <!-- Sparkles -->
+  <path fill="#a5f3fc" d="M724 156
+    Q738 220 802 234
+    Q738 248 724 312
+    Q710 248 646 234
+    Q710 220 724 156 Z"/>
+  <path fill="#cffafe" d="M618 276
+    Q625 310 659 317
+    Q625 324 618 358
+    Q611 324 577 317
+    Q611 310 618 276 Z"/>
+
+  <!-- Folder: back silhouette with tab, front panel inside it -->
+  <g filter="url(#soft)">
+    <path fill="#93a3fa" d="M212 514
+      a44 44 0 0 1 44-44 h44
+      l40 -50 h60
+      l40 50 h328
+      a44 44 0 0 1 44 44 v202
+      a44 44 0 0 1 -44 44 h-512
+      a44 44 0 0 1 -44 -44 z"/>
+    <path fill="url(#front)" d="M212 564
+      a44 44 0 0 1 44-44 h512
+      a44 44 0 0 1 44 44 v152
+      a44 44 0 0 1 -44 44 h-512
+      a44 44 0 0 1 -44 -44 z"/>
+  </g>
+</svg>

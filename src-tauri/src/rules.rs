@@ -1,4 +1,4 @@
-use crate::config::{move_file, AppError, AppResult, MoveRecord};
+use crate::config::{move_file, privacy_excluded, AppError, AppResult, MoveRecord};
 use crate::indexer::skip_dir;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -21,6 +21,10 @@ pub struct OrganizePlanItem {
     pub from: String,
     pub to: String,
     pub reason: String,
+    /// Source sits inside a Git worktree; moving it rewrites the repo's
+    /// working tree behind git's back, so the UI warns before applying.
+    #[serde(default)]
+    pub in_git: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,21 +38,25 @@ pub struct OrganizePlan {
 /// Preview organize by walking the workspace tree recursively.
 /// `max_depth` limits how deep we scan (relative to workspace root); default 3.
 pub fn preview_organize(root: &Path, rules: &[OrganizeRule]) -> AppResult<OrganizePlan> {
-    preview_organize_with_depth(root, rules, 3)
+    preview_organize_with_depth(root, rules, 3, &[])
 }
 
 pub fn preview_organize_with_depth(
     root: &Path,
     rules: &[OrganizeRule],
     max_depth: usize,
+    excludes: &[String],
 ) -> AppResult<OrganizePlan> {
     if !root.is_dir() {
-        return Err(AppError::Message("Workspace root is not a directory".into()));
+        return Err(AppError::Message(
+            "Workspace root is not a directory".into(),
+        ));
     }
 
     // Build a set of target dir names so we skip files already inside them.
     let target_names: std::collections::HashSet<&str> =
         rules.iter().map(|r| r.target_dir.as_str()).collect();
+    let git_roots = crate::indexer::collect_git_roots(root);
     let mut reserved: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::new();
 
@@ -57,6 +65,10 @@ pub fn preview_organize_with_depth(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // Privacy exclusions are invisible: neither listed nor moved.
+            if e.depth() > 0 && privacy_excluded(excludes, e.path()) {
+                return false;
+            }
             // Skip hidden dirs and known noise
             if e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy();
@@ -132,6 +144,7 @@ pub fn preview_organize_with_depth(
                 from: path.to_string_lossy().to_string(),
                 to: dest.to_string_lossy().to_string(),
                 reason,
+                in_git: git_roots.iter().any(|r| path.starts_with(r)),
             });
             break;
         }
@@ -141,7 +154,12 @@ pub fn preview_organize_with_depth(
 
 /// Pick `stem.ext`, `stem-1.ext`, `stem-2.ext`, … skipping existing paths
 /// and paths already reserved by other plan items.
-fn unique_dest(dest_dir: &Path, stem: &str, ext: &str, reserved: &HashSet<PathBuf>) -> PathBuf {
+pub(crate) fn unique_dest(
+    dest_dir: &Path,
+    stem: &str,
+    ext: &str,
+    reserved: &HashSet<PathBuf>,
+) -> PathBuf {
     let mut n = 0u32;
     loop {
         let name = if n == 0 {
@@ -185,14 +203,18 @@ pub fn preview_ai_organize(
     root: &Path,
     rules: &[OrganizeRule],
     max_depth: usize,
+    excludes: &[String],
     classify_batch: &dyn Fn(&[(String, String, u64)]) -> Vec<Option<String>>,
 ) -> AppResult<OrganizePlan> {
     if !root.is_dir() {
-        return Err(AppError::Message("Workspace root is not a directory".into()));
+        return Err(AppError::Message(
+            "Workspace root is not a directory".into(),
+        ));
     }
 
     let target_names: std::collections::HashSet<&str> =
         rules.iter().map(|r| r.target_dir.as_str()).collect();
+    let git_roots = crate::indexer::collect_git_roots(root);
     let mut reserved: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::new();
     let mut unmatched: Vec<Candidate> = Vec::new();
@@ -202,6 +224,11 @@ pub fn preview_ai_organize(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // Privacy exclusions never reach the classifier either — not
+            // even their names leave the machine.
+            if e.depth() > 0 && privacy_excluded(excludes, e.path()) {
+                return false;
+            }
             if e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy();
                 !skip_dir(&name) && !target_names.contains(name.as_ref())
@@ -263,6 +290,7 @@ pub fn preview_ai_organize(
                     from: path.to_string_lossy().to_string(),
                     to: dest.to_string_lossy().to_string(),
                     reason: format!("matched rule → {}  (from {})", rule.target_dir, rel),
+                    in_git: git_roots.iter().any(|r| path.starts_with(r)),
                 });
             }
             matched = true;
@@ -332,6 +360,7 @@ pub fn preview_ai_organize(
                 from: c.path.to_string_lossy().to_string(),
                 to: dest.to_string_lossy().to_string(),
                 reason: format!("AI 分类建议 → {}  (from {})", cat, rel),
+                in_git: git_roots.iter().any(|r| c.path.starts_with(r)),
             });
         }
     }
@@ -343,13 +372,23 @@ pub fn preview_ai_organize(
 /// Validate the plan up front (all sources exist, no target collisions),
 /// then move each item; if any move fails, roll back the ones already done
 /// so a failure never leaves a half-applied, un-undoable state.
+///
+/// A target that already exists on disk is rejected — unless it is itself
+/// the source of another plan item (a rename chain like `b→c, a→b`), in
+/// which case moves are ordered so the occupier vacates first. A true swap
+/// cycle (`a↔b`) cannot be executed without a temporary name and is refused
+/// before anything is touched.
 pub fn apply_organize(plan: &OrganizePlan) -> AppResult<Vec<MoveRecord>> {
+    let froms: HashSet<&str> = plan.items.iter().map(|i| i.from.as_str()).collect();
     let mut tos: HashSet<PathBuf> = HashSet::new();
     for item in &plan.items {
         let from = PathBuf::from(&item.from);
         let to = PathBuf::from(&item.to);
         if from == to {
-            return Err(AppError::Message(format!("Source equals target: {}", item.from)));
+            return Err(AppError::Message(format!(
+                "Source equals target: {}",
+                item.from
+            )));
         }
         if !from.exists() {
             return Err(AppError::Message(format!(
@@ -357,8 +396,11 @@ pub fn apply_organize(plan: &OrganizePlan) -> AppResult<Vec<MoveRecord>> {
                 item.from
             )));
         }
-        if to.exists() {
-            return Err(AppError::Message(format!("Target already exists: {}", item.to)));
+        if to.exists() && !froms.contains(item.to.as_str()) {
+            return Err(AppError::Message(format!(
+                "Target already exists: {}",
+                item.to
+            )));
         }
         if !tos.insert(to) {
             return Err(AppError::Message(format!(
@@ -368,12 +410,45 @@ pub fn apply_organize(plan: &OrganizePlan) -> AppResult<Vec<MoveRecord>> {
         }
     }
 
-    let mut moves = Vec::new();
-    for item in &plan.items {
+    // Order moves so an item whose target is occupied by another plan item's
+    // source runs after that item. If no item has a free target, the plan
+    // contains a swap cycle, which we refuse to execute.
+    let mut remaining: Vec<&OrganizePlanItem> = plan.items.iter().collect();
+    let mut ordered: Vec<&OrganizePlanItem> = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let idx = remaining
+            .iter()
+            .position(|cand| !remaining.iter().any(|other| other.from == cand.to));
+        match idx {
+            Some(i) => ordered.push(remaining.remove(i)),
+            None => {
+                return Err(AppError::Message(
+                    "Plan contains a circular rename (e.g. a↔b); cannot apply without data loss"
+                        .into(),
+                ));
+            }
+        }
+    }
+
+    let mut moves: Vec<MoveRecord> = Vec::new();
+    for item in ordered {
         let from = PathBuf::from(&item.from);
         let to = PathBuf::from(&item.to);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
+        }
+        // `fs::rename` silently overwrites an existing target on Unix, so
+        // re-check right before moving: something may have claimed the path
+        // between validation and execution. Never clobber.
+        if to.exists() {
+            for m in moves.iter().rev() {
+                let _ = move_file(Path::new(&m.to), Path::new(&m.from));
+            }
+            return Err(AppError::Message(format!(
+                "Target appeared before move: {}; rolled back {} already-applied move(s)",
+                item.to,
+                moves.len()
+            )));
         }
         match move_file(&from, &to) {
             Ok(()) => moves.push(MoveRecord {
@@ -400,6 +475,17 @@ pub fn undo_moves(moves: &[MoveRecord]) -> AppResult<()> {
         let to = PathBuf::from(&m.from);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
+        }
+        if !from.exists() {
+            if to.exists() {
+                // Already undone by an earlier partial run — undo must be
+                // idempotent so a retried entry does not get stuck.
+                continue;
+            }
+            return Err(AppError::Message(format!(
+                "Cannot undo, both current and original location are missing: {}",
+                m.from
+            )));
         }
         if to.exists() {
             return Err(AppError::Message(format!(
@@ -509,7 +595,10 @@ mod tests {
 
         let result = apply_organize(&plan);
         assert!(result.is_err(), "should fail when target exists");
-        assert!(src.exists(), "source should NOT be touched on validation failure");
+        assert!(
+            src.exists(),
+            "source should NOT be touched on validation failure"
+        );
     }
 
     #[test]
@@ -532,7 +621,10 @@ mod tests {
         let (root, _tmp) = temp_workspace();
         let rules = default_course_rules();
         let plan = preview_organize(&root, &rules).expect("preview succeed");
-        assert!(plan.items.is_empty(), "empty dir should produce no plan items");
+        assert!(
+            plan.items.is_empty(),
+            "empty dir should produce no plan items"
+        );
     }
 
     #[test]
@@ -594,6 +686,78 @@ mod tests {
     }
 
     #[test]
+    fn test_apply_executes_rename_chain() {
+        // b.txt → b_old.txt, a.txt → b.txt: the second target is occupied by
+        // the first item's source, so the plan is valid but order-sensitive.
+        let (root, _tmp) = temp_workspace();
+        let a = touch(&root, "a.txt");
+        let b = touch(&root, "b.txt");
+        fs::write(&a, b"aaa").unwrap();
+        fs::write(&b, b"bbb").unwrap();
+
+        let plan = OrganizePlan {
+            items: vec![
+                OrganizePlanItem {
+                    from: a.to_string_lossy().to_string(),
+                    to: b.to_string_lossy().to_string(),
+                    reason: "test".into(),
+                    in_git: false,
+                },
+                OrganizePlanItem {
+                    from: b.to_string_lossy().to_string(),
+                    to: root.join("b_old.txt").to_string_lossy().to_string(),
+                    reason: "test".into(),
+                    in_git: false,
+                },
+            ],
+            note: None,
+        };
+
+        let moves = apply_organize(&plan).expect("chain should apply");
+        assert_eq!(moves.len(), 2);
+        assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"aaa");
+        assert_eq!(fs::read(root.join("b_old.txt")).unwrap(), b"bbb");
+        assert!(!a.exists());
+
+        // And the whole chain is undoable.
+        undo_moves(&moves).expect("undo chain");
+        assert_eq!(fs::read(&a).unwrap(), b"aaa");
+        assert_eq!(fs::read(&b).unwrap(), b"bbb");
+    }
+
+    #[test]
+    fn test_apply_refuses_swap_cycle() {
+        // a.txt → b.txt, b.txt → a.txt: no execution order avoids a temp
+        // name, so the plan must be refused before anything moves.
+        let (root, _tmp) = temp_workspace();
+        let a = touch(&root, "a.txt");
+        let b = touch(&root, "b.txt");
+
+        let plan = OrganizePlan {
+            items: vec![
+                OrganizePlanItem {
+                    from: a.to_string_lossy().to_string(),
+                    to: b.to_string_lossy().to_string(),
+                    reason: "test".into(),
+                    in_git: false,
+                },
+                OrganizePlanItem {
+                    from: b.to_string_lossy().to_string(),
+                    to: a.to_string_lossy().to_string(),
+                    reason: "test".into(),
+                    in_git: false,
+                },
+            ],
+            note: None,
+        };
+
+        let result = apply_organize(&plan);
+        assert!(result.is_err(), "swap cycle must be refused");
+        assert!(result.unwrap_err().to_string().contains("circular"));
+        assert!(a.exists() && b.exists(), "nothing may move on refusal");
+    }
+
+    #[test]
     fn test_recursive_organize_finds_nested() {
         let (root, _tmp) = temp_workspace();
         touch(&root, "subdir/lecture.pdf");
@@ -601,7 +765,7 @@ mod tests {
         touch(&root, "subdir/deep/very/deep/slides.pptx");
 
         let rules = default_course_rules();
-        let plan = preview_organize_with_depth(&root, &rules, 3).expect("preview succeed");
+        let plan = preview_organize_with_depth(&root, &rules, 3, &[]).expect("preview succeed");
 
         // depth 3 should find subdir/lecture.pdf and subdir/deep/notes.md
         // but NOT subdir/deep/very/deep/slides.pptx
@@ -636,7 +800,7 @@ mod tests {
         touch(&root, "blob.xyz"); // AI phase → Custom/XYZ
         touch(&root, "mystery.zzz"); // no rule, AI says None → untouched
 
-        let plan = preview_ai_organize(&root, &default_course_rules(), 3, &fake_classifier)
+        let plan = preview_ai_organize(&root, &default_course_rules(), 3, &[], &fake_classifier)
             .expect("ai preview succeed");
 
         let pdf = plan.items.iter().find(|i| i.from.ends_with("lecture.pdf"));
@@ -658,9 +822,8 @@ mod tests {
         // Already inside the AI-suggested category → no move
         touch(&root, "Custom/XYZ/keep.xyz");
 
-        let plan =
-            preview_ai_organize(&root, &default_course_rules(), 3, &fake_classifier)
-                .expect("ai preview succeed");
+        let plan = preview_ai_organize(&root, &default_course_rules(), 3, &[], &fake_classifier)
+            .expect("ai preview succeed");
         assert!(
             plan.items.is_empty(),
             "a file already in its AI category must not move"
@@ -673,7 +836,7 @@ mod tests {
         touch(&root, "a/one.xyz");
         touch(&root, "b/one.xyz"); // same name, same AI category
 
-        let plan = preview_ai_organize(&root, &default_course_rules(), 3, &fake_classifier)
+        let plan = preview_ai_organize(&root, &default_course_rules(), 3, &[], &fake_classifier)
             .expect("ai preview succeed");
         assert_eq!(plan.items.len(), 2);
         let mut dests: Vec<&str> = plan.items.iter().map(|i| i.to.as_str()).collect();
@@ -681,5 +844,133 @@ mod tests {
         dests.dedup();
         assert_eq!(dests.len(), 2, "AI plan targets must be unique");
         assert!(dests.iter().any(|d| d.ends_with("one-1.xyz")));
+    }
+
+    #[test]
+    fn test_preview_flags_git_worktree_files() {
+        // Workspace root is itself a repo → every plan item is flagged.
+        let (root, _tmp) = temp_workspace();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        touch(&root, "lecture.pdf");
+
+        let plan = preview_organize(&root, &default_course_rules()).expect("preview");
+        assert!(!plan.items.is_empty());
+        assert!(plan.items.iter().all(|i| i.in_git), "repo files flagged");
+
+        // Nested repo: only files inside it are flagged.
+        let (mixed, _t2) = temp_workspace();
+        fs::create_dir_all(mixed.join("repo/.git")).unwrap();
+        touch(&mixed, "top.pdf");
+        touch(&mixed, "repo/notes.md");
+        let plan = preview_organize(&mixed, &default_course_rules()).expect("preview 2");
+        let in_repo = plan
+            .items
+            .iter()
+            .find(|i| i.from.ends_with("notes.md"))
+            .unwrap();
+        let outside = plan
+            .items
+            .iter()
+            .find(|i| i.from.ends_with("top.pdf"))
+            .unwrap();
+        assert!(in_repo.in_git);
+        assert!(!outside.in_git);
+
+        // Plain workspace: no flags, no warning.
+        let (plain, _t3) = temp_workspace();
+        touch(&plain, "lecture.pdf");
+        let plan = preview_organize(&plain, &default_course_rules()).expect("preview 3");
+        assert!(plan.items.iter().all(|i| !i.in_git));
+        assert!(plan.note.is_none());
+    }
+
+    #[test]
+    fn test_preview_organize_respects_privacy_excludes() {
+        // Excluded paths are invisible to organizing: neither the excluded
+        // directory subtree nor name-pattern matches may appear in the plan.
+        let (root, _tmp) = temp_workspace();
+        touch(&root, "normal.pdf");
+        touch(&root, "private/secret.pdf");
+        touch(&root, "keys/server.pem");
+        touch(&root, "密码表.pdf");
+
+        let excludes = vec![
+            root.join("private").to_string_lossy().to_string(),
+            "*.pem".to_string(),
+            "*密码*".to_string(),
+        ];
+        let plan = preview_organize_with_depth(&root, &default_course_rules(), 3, &excludes)
+            .expect("preview");
+
+        let dests: Vec<&str> = plan.items.iter().map(|i| i.from.as_str()).collect();
+        assert_eq!(
+            plan.items.len(),
+            1,
+            "only normal.pdf may be organized; got {dests:?}"
+        );
+        assert!(plan.items[0].from.ends_with("normal.pdf"));
+        // The excluded files stay on disk, untouched.
+        assert!(root.join("private/secret.pdf").exists());
+        assert!(root.join("keys/server.pem").exists());
+        assert!(root.join("密码表.pdf").exists());
+    }
+
+    #[test]
+    fn test_preview_ai_organize_never_sends_excluded_names() {
+        // The AI phase must not even see excluded files: a classifier that
+        // panics on unexpected input proves they never arrive.
+        fn strict_classifier(files: &[(String, String, u64)]) -> Vec<Option<String>> {
+            files
+                .iter()
+                .map(|(name, _, _)| {
+                    assert!(
+                        !name.contains("secret") && !name.contains("密码"),
+                        "leaked: {name}"
+                    );
+                    if name.ends_with(".xyz") {
+                        Some("Custom/XYZ".into())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+        let (root, _tmp) = temp_workspace();
+        touch(&root, "private/secret.xyz");
+        touch(&root, "open.xyz");
+
+        let excludes = vec![root.join("private").to_string_lossy().to_string()];
+        let plan = preview_ai_organize(
+            &root,
+            &default_course_rules(),
+            3,
+            &excludes,
+            &strict_classifier,
+        )
+        .expect("preview");
+        assert_eq!(plan.items.len(), 1);
+        assert!(plan.items[0].from.ends_with("open.xyz"));
+    }
+
+    #[test]
+    fn test_undo_is_idempotent_after_partial_restore() {
+        let (root, _tmp) = temp_workspace();
+        let a = touch(&root, "a.pdf");
+        let b = touch(&root, "b.pdf");
+
+        let plan = preview_organize(&root, &default_course_rules()).expect("preview");
+        let moves = apply_organize(&plan).expect("apply");
+
+        // Simulate a partial undo: one file already moved back by hand, as
+        // happens when an earlier undo attempt failed halfway through.
+        fs::rename(&moves[0].to, &moves[0].from).unwrap();
+
+        // Retrying the full undo must skip the already-restored move and
+        // finish the rest instead of erroring out and stranding the entry.
+        undo_moves(&moves).expect("retrying a partial undo must succeed");
+        assert!(a.exists() && b.exists(), "both files back at their origins");
+        for m in &moves {
+            assert!(!PathBuf::from(&m.to).exists(), "no moved copies remain");
+        }
     }
 }

@@ -18,6 +18,8 @@ import type {
   FilePreview,
   DuplicateGroup,
   RenameSpec,
+  SearchMatch,
+  SearchMode,
 } from "./types";
 import { formatSize } from "./types";
 
@@ -33,6 +35,8 @@ import SettingsPanel from "./components/SettingsPanel";
 import StatusBar from "./components/StatusBar";
 
 const PAGE_SIZE = 500;
+/** 自动刷新的最小间隔：fs-watch 事件风暴时避免连续全量重扫。 */
+const AUTO_REFRESH_MIN_INTERVAL = 2000;
 
 function App() {
   const [tab, setTab] = useState<Tab>("workspaces");
@@ -50,7 +54,7 @@ function App() {
   const [diffContent, setDiffContent] = useState("");
   const [aiEnabled, setAiEnabled] = useState(false);
   const [autoSnapshot, setAutoSnapshot] = useState(true);
-  const [status, setStatus] = useState("Ready");
+  const [status, setStatus] = useState("就绪");
   const [busy, setBusy] = useState<string | null>(null);
   const [duplicates, setDuplicates] = useState<DuplicateGroup[]>([]);
   const [largeFiles, setLargeFiles] = useState<LargeFileEntry[]>([]);
@@ -59,7 +63,21 @@ function App() {
   const [dataDir, setDataDir] = useState("");
   const [preview, setPreview] = useState<FilePreview | null>(null);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
+  const [searchMode, setSearchMode] = useState<SearchMode>("name");
+  const [contentResults, setContentResults] = useState<SearchMatch[]>([]);
   const fileOffsetRef = useRef(0);
+  // Monotonic request id: a slow list_files response arriving after a
+  // workspace switch or query change must not overwrite the newer results.
+  const filesReqIdRef = useRef(0);
+  // fs-watch auto-refresh bookkeeping (refs: the listener must see the
+  // latest values without re-subscribing on every render).
+  const busyRef = useRef<string | null>(null);
+  const lastAutoRefreshRef = useRef(0);
+  const pendingAutoRefreshRef = useRef(false);
+
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
 
   const active = useMemo(
     () => workspaces.find((w) => w.id === activeId) ?? null,
@@ -95,19 +113,43 @@ function App() {
         fileOffsetRef.current = 0;
         return;
       }
+      const reqId = ++filesReqIdRef.current;
       const offset = append ? fileOffsetRef.current : 0;
       const list = await invoke<FileEntry[]>("list_files", {
         workspaceId: activeId,
-        query: query || null,
+        // Content mode searches file contents, not the listing
+        query: searchMode === "name" ? query || null : null,
         max: PAGE_SIZE,
         offset,
       });
+      if (reqId !== filesReqIdRef.current) return; // superseded by a newer request
       setFiles((prev) => (append ? [...prev, ...list] : list));
       fileOffsetRef.current = offset + list.length;
       setHasMore(list.length === PAGE_SIZE);
     },
-    [activeId, query],
+    [activeId, query, searchMode],
   );
+
+  /** Refresh keeping how far the user has paged: an fs-watch auto refresh
+   * that silently shrank a 3-page list back to page 1 would hide files the
+   * user may be basing selections on. */
+  const refreshLoadedFiles = useCallback(async () => {
+    const count = fileOffsetRef.current;
+    if (count <= PAGE_SIZE || !activeId) {
+      return refreshFiles(false);
+    }
+    const reqId = ++filesReqIdRef.current;
+    const list = await invoke<FileEntry[]>("list_files", {
+      workspaceId: activeId,
+      query: searchMode === "name" ? query || null : null,
+      max: count,
+      offset: 0,
+    });
+    if (reqId !== filesReqIdRef.current) return;
+    setFiles(list);
+    fileOffsetRef.current = list.length;
+    setHasMore(list.length === count);
+  }, [activeId, query, searchMode, refreshFiles]);
 
   const refreshSnapshots = useCallback(async () => {
     const list = await invoke<SnapshotMeta[]>("list_snapshots");
@@ -133,19 +175,43 @@ function App() {
 
   // Refresh files when tab changes to files/versions. Search input is
   // debounced so typing doesn't trigger a full backend walk per keystroke.
+  // Content mode runs the grep-like content search instead of re-listing.
   const searchTimerRef = useRef<number | null>(null);
   useEffect(() => {
     if (tab !== "files" && tab !== "versions") return;
     if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
-    searchTimerRef.current = window.setTimeout(() => {
-      refreshFiles().catch((e) => setStatus(String(e)));
-    }, query ? 300 : 0);
+    searchTimerRef.current = window.setTimeout(
+      () => {
+        if (searchMode === "content") {
+          const q = query.trim();
+          if (!q || !activeId) {
+            setContentResults([]);
+            return;
+          }
+          invoke<SearchMatch[]>("search_files", {
+            workspaceId: activeId,
+            query: q,
+          })
+            .then((res) => {
+              setContentResults(res);
+              setStatus(`内容搜索：${res.length} 处匹配`);
+            })
+            .catch((e) => setStatus(String(e)));
+        } else {
+          refreshFiles().catch((e) => setStatus(String(e)));
+        }
+      },
+      query ? 300 : 0,
+    );
     return () => {
       if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
     };
-  }, [tab, query, refreshFiles]);
+  }, [tab, query, searchMode, activeId, refreshFiles]);
 
   // Auto-refresh when the backend watcher reports filesystem changes.
+  // Each refresh is a full backend walk, so: never refresh while another
+  // operation is in flight (queue one instead), and throttle bursts to at
+  // most one auto-refresh per AUTO_REFRESH_MIN_INTERVAL.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let timer: number | null = null;
@@ -153,10 +219,19 @@ function App() {
       try {
         unlisten = await listen("fs-changed", () => {
           if (tab !== "files" && tab !== "versions") return;
+          if (busyRef.current) {
+            pendingAutoRefreshRef.current = true;
+            return;
+          }
+          const wait = Math.max(
+            0,
+            AUTO_REFRESH_MIN_INTERVAL - (Date.now() - lastAutoRefreshRef.current),
+          );
           if (timer) window.clearTimeout(timer);
           timer = window.setTimeout(() => {
-            refreshFiles().catch((e) => setStatus(String(e)));
-          }, 300);
+            lastAutoRefreshRef.current = Date.now();
+            refreshLoadedFiles().catch((e) => setStatus(String(e)));
+          }, 300 + wait);
         });
       } catch (e) {
         setStatus(String(e));
@@ -166,7 +241,20 @@ function App() {
       unlisten?.();
       if (timer) window.clearTimeout(timer);
     };
-  }, [tab, refreshFiles]);
+  }, [tab, refreshLoadedFiles]);
+
+  // A refresh was queued while busy — run it once the app goes idle again.
+  useEffect(() => {
+    if (
+      !busy &&
+      pendingAutoRefreshRef.current &&
+      (tab === "files" || tab === "versions")
+    ) {
+      pendingAutoRefreshRef.current = false;
+      lastAutoRefreshRef.current = Date.now();
+      refreshLoadedFiles().catch((e) => setStatus(String(e)));
+    }
+  }, [busy, tab, refreshLoadedFiles]);
 
   // Keyboard shortcuts: ⌘/Ctrl+F focus search, ⌘/Ctrl+R refresh, ⌘/Ctrl+Enter apply plan.
   useEffect(() => {
@@ -194,7 +282,9 @@ function App() {
 
   // ── Workspace actions ──────────────────────────────────────
 
-  /** Switch workspace and clear per-workspace UI state. */
+  /** Switch workspace and clear per-workspace UI state. Search state is
+   * per-workspace too: a leftover query would silently filter the new
+   * workspace's listing. */
   function selectWorkspace(id: string) {
     setActiveId(id);
     setSelectedFiles(new Set());
@@ -202,35 +292,38 @@ function App() {
     setPreviewPath(null);
     setDuplicates([]);
     setLargeFiles([]);
+    setContentResults([]);
     setPlan(null);
+    setQuery("");
+    setSearchMode("name");
   }
 
   async function addWorkspace() {
-    const selected = await open({ directory: true, multiple: false });
-    if (!selected || Array.isArray(selected)) return;
     try {
+      const selected = await open({ directory: true, multiple: false });
+      if (!selected || Array.isArray(selected)) return;
       const ws = await invoke<Workspace>("add_workspace", {
         path: selected,
         name: null,
       });
-      setStatus(`Added workspace: ${ws.name}`);
+      setStatus(`已添加工作区：${ws.name}`);
       await refreshWorkspaces();
       selectWorkspace(ws.id);
     } catch (e) {
-      setStatus(String(e));
+      setStatus(`添加工作区失败：${String(e)}`);
     }
   }
 
   async function removeWorkspace(id: string) {
     const name = workspaces.find((w) => w.id === id)?.name ?? id;
     const ok = await confirm(
-      `确定移除工作区「${name}」？\n\n只是从 FileJanitor 移除，不会删除本机文件。`,
+      `确定移除工作区「${name}」？\n\n只是从 FileJanitor 移除，不会删除本机文件；该工作区的操作记录仍保留在下方「操作历史」中，可随时撤销。`,
       { title: "移除工作区", kind: "warning" },
     );
     if (!ok) return;
     try {
       await invoke("remove_workspace", { id });
-      setStatus("Workspace removed");
+      setStatus("工作区已移除");
       await refreshWorkspaces();
     } catch (e) {
       setStatus(String(e));
@@ -247,7 +340,7 @@ function App() {
         rules: null,
       });
       setPlan(p);
-      setStatus(`Preview: ${p.items.length} moves`);
+      setStatus(`整理预览：${p.items.length} 项移动`);
       setTab("organize");
     });
   }
@@ -259,22 +352,27 @@ function App() {
         workspaceId: activeId,
       });
       setPlan(p);
-      setStatus(`AI 整理预览: ${p.items.length} moves`);
+      setStatus(`AI 整理预览：${p.items.length} 项移动`);
       setTab("organize");
     });
   }
 
   async function applyOrganize() {
     if (!activeId || !plan) return;
+    const gitCount = plan.items.filter((i) => i.in_git).length;
+    const gitWarning = gitCount
+      ? `\n\n⚠️ 其中 ${gitCount} 项位于 Git 仓库内，移动会改变仓库工作树；这些文件建议改用 Git 通道管理。`
+      : "";
     const ok = await confirm(
-      `确认执行 ${plan.items.length} 项整理移动？\n\n整理前自动快照已开启时，会先保存快照以便恢复。`,
+      `确认执行 ${plan.items.length} 项整理移动？${gitWarning}\n\n整理前自动快照已开启时，会先保存快照以便恢复。`,
       { title: "执行整理", kind: "warning" },
     );
     if (!ok) return;
     await run("正在执行整理…", async () => {
       await invoke("apply_organize", { workspaceId: activeId, plan });
-      setStatus("Organize applied (undo available)");
+      setStatus("整理已执行（可撤销）");
       setPlan(null);
+      setSelectedFiles(new Set());
       await refreshFiles();
     });
   }
@@ -290,9 +388,15 @@ function App() {
       const entry = await invoke<UndoEntry>("undo_last_organize", {
         workspaceId: activeId,
       });
-      setStatus(
-        `已撤销 ${entry.kind === "review" ? "复核移动" : "整理"}（${entry.moves.length} 项）`,
-      );
+      const kindName =
+        entry.kind === "review"
+          ? "复核移动"
+          : entry.kind === "cleanup"
+            ? "空文件夹清理"
+            : entry.kind === "restore"
+              ? "复核区恢复"
+              : "整理";
+      setStatus(`已撤销${kindName}（${entry.moves.length} 项）`);
       await refreshFiles();
     });
   }
@@ -361,7 +465,7 @@ function App() {
       });
       setDuplicates(groups);
       const total = groups.reduce((s, g) => s + g.wasted, 0);
-      setStatus(`Found ${groups.length} duplicate groups (可释放 ${formatSize(total)})`);
+      setStatus(`找到 ${groups.length} 组重复文件（可释放 ${formatSize(total)}）`);
     });
   }
 
@@ -391,7 +495,63 @@ function App() {
         topN: 20,
       });
       setLargeFiles(entries);
-      setStatus(`Found ${entries.length} large files`);
+      setStatus(`找到 ${entries.length} 个大文件`);
+    });
+  }
+
+  /** Move the selected files into a user-picked folder (in the workspace). */
+  async function moveSelectedFiles() {
+    if (!activeId || !active) return;
+    const paths = [...selectedFiles].filter((p) =>
+      files.some((f) => f.path === p && !f.is_dir),
+    );
+    if (paths.length === 0) {
+      setStatus("先勾选要移动的文件");
+      return;
+    }
+    const target = await open({
+      directory: true,
+      multiple: false,
+      defaultPath: active.path,
+      title: "选择目标文件夹（须在当前工作区内）",
+    });
+    if (!target || Array.isArray(target)) return;
+    await run("生成移动预览…", async () => {
+      const p = await invoke<OrganizePlan>("preview_move_files", {
+        workspaceId: activeId,
+        paths,
+        targetDir: target,
+      });
+      setPlan(p);
+      setStatus(`移动预览: ${p.items.length} 个文件`);
+      setTab("organize");
+    });
+  }
+
+  /** Mark the selected files as private: they become invisible to every
+   * scan (listing, organize, dedupe, search, stats) and are never sent to
+   * an AI provider — not even their names. Managed in 设置 → 隐私保护. */
+  async function addPrivacyExclude() {
+    if (!activeId) return;
+    const paths = [...selectedFiles].filter((p) =>
+      files.some((f) => f.path === p && !f.is_dir),
+    );
+    if (paths.length === 0) {
+      setStatus("先勾选要标记为隐私的文件");
+      return;
+    }
+    const ok = await confirm(
+      `把选中的 ${paths.length} 个文件加入隐私排除？\n\n它们将不再出现在文件列表中，软件不会读取、整理、快照或把文件名发给 AI。可随时在「设置 → 隐私保护」移除排除项。`,
+      { title: "加入隐私排除", kind: "warning" },
+    );
+    if (!ok) return;
+    await run("加入隐私排除…", async () => {
+      const list = await invoke<string[]>("add_privacy_exclude", { entries: paths });
+      setStatus(`已加入隐私排除（共 ${list.length} 条）`);
+      setSelectedFiles(new Set());
+      setPreview(null);
+      setPreviewPath(null);
+      await refreshFiles();
     });
   }
 
@@ -434,7 +594,7 @@ function App() {
       files.some((f) => f.path === p && !f.is_dir),
     );
     if (paths.length === 0) {
-      setStatus("Select files first (non-Git files only by default)");
+      setStatus("请先勾选文件（Git 仓库内文件默认跳过）");
       return;
     }
     await run("创建快照…", async () => {
@@ -442,7 +602,7 @@ function App() {
         paths,
         label: `manual-${new Date().toISOString().slice(0, 19)}`,
       });
-      setStatus(`Snapshot created: ${snap.label}`);
+      setStatus(`快照已创建：${snap.label}`);
       setSelectedFiles(new Set());
       await refreshSnapshots();
       setTab("versions");
@@ -459,7 +619,7 @@ function App() {
     if (!ok) return;
     await run("回滚快照…", async () => {
       const n = await invoke<number>("restore_snapshot", { id });
-      setStatus(`Restored ${n} files`);
+      setStatus(`已恢复 ${n} 个文件`);
       await refreshFiles();
     });
   }
@@ -474,7 +634,7 @@ function App() {
     if (!ok) return;
     await run("删除快照…", async () => {
       await invoke("delete_snapshot", { id });
-      setStatus("Snapshot deleted");
+      setStatus("快照已删除");
       await refreshSnapshots();
     });
   }
@@ -484,7 +644,7 @@ function App() {
   async function loadGit() {
     const path = gitPath || active?.path;
     if (!path) {
-      setStatus("Set a path inside a Git repo");
+      setStatus("请先输入 Git 仓库内的路径");
       return;
     }
     await run("读取 Git 状态…", async () => {
@@ -493,7 +653,7 @@ function App() {
       setCommitMsg(st.suggested_message);
       setCommitFiles(new Set(st.changed_files));
       setDiffContent("");
-      setStatus(`Git: ${st.branch} · ${st.changed_files.length} changes`);
+      setStatus(`Git：${st.branch} · ${st.changed_files.length} 处变更`);
     });
   }
 
@@ -518,7 +678,7 @@ function App() {
         message: commitMsg,
         files: [...commitFiles],
       });
-      setStatus(`Committed ${hash}`);
+      setStatus(`已提交 ${hash}`);
       setDiffContent("");
       setCommitFiles(new Set());
       await loadGit();
@@ -573,7 +733,7 @@ function App() {
     try {
       await invoke("set_ai_enabled", { enabled: next });
       setAiEnabled(next);
-      setStatus(next ? "AI plugin enabled" : "AI plugin disabled");
+      setStatus(next ? "AI 已开启" : "AI 已关闭");
     } catch (e) {
       setStatus(String(e));
     }
@@ -584,9 +744,7 @@ function App() {
       await invoke("set_auto_snapshot", { enabled: next });
       setAutoSnapshot(next);
       setStatus(
-        next
-          ? "Auto-snapshot before organize: ON"
-          : "Auto-snapshot before organize: OFF",
+        next ? "整理前自动快照：已开启" : "整理前自动快照：已关闭",
       );
     } catch (e) {
       setStatus(String(e));
@@ -611,6 +769,8 @@ function App() {
             onAdd={addWorkspace}
             onRemove={removeWorkspace}
             onUndoOrganize={undoOrganize}
+            onRefreshFiles={() => refreshFiles()}
+            onNotify={setStatus}
           />
         )}
 
@@ -626,7 +786,11 @@ function App() {
             hasMore={hasMore}
             preview={preview}
             previewPath={previewPath}
+            searchFocusTick={searchFocusTick}
+            searchMode={searchMode}
+            contentResults={contentResults}
             onQueryChange={setQuery}
+            onSearchModeChange={setSearchMode}
             onRefresh={() => refreshFiles()}
             onLoadMore={loadMoreFiles}
             onToggleSelect={toggleSelect}
@@ -635,13 +799,14 @@ function App() {
             onScanDuplicates={scanDuplicates}
             onScanLargeFiles={scanLargeFiles}
             onMoveToReview={moveToReview}
+            onMoveSelected={moveSelectedFiles}
             onPreviewFile={loadPreview}
             onClosePreview={closePreview}
             onRevealFile={revealFile}
             onOpenFile={openFile}
             onTrashSelected={trashSelected}
             onPreviewRename={previewRename}
-            searchFocusTick={searchFocusTick}
+            onAddPrivacy={addPrivacyExclude}
           />
         )}
 
@@ -650,6 +815,7 @@ function App() {
             plan={plan}
             aiEnabled={aiEnabled}
             activeName={active?.name ?? null}
+            activePath={active?.path ?? null}
             busy={busy}
             onPreview={previewOrganize}
             onPreviewAi={previewAiOrganize}

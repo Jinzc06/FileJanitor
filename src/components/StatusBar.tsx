@@ -4,5 +4,10 @@ interface StatusBarProps {
 }
 
 export default function StatusBar({ status, busy }: StatusBarProps) {
-  return <footer className="status">{busy ?? status}</footer>;
+  return (
+    <footer className="status">
+      {busy && <span className="spinner" aria-hidden="true" />}
+      <span>{busy ?? status}</span>
+    </footer>
+  );
 }

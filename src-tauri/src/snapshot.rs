@@ -1,7 +1,10 @@
-use crate::config::{data_dir, ensure_inside_workspace, AppError, AppResult, Workspace};
+use crate::config::{
+    atomic_write, data_dir, ensure_inside_workspace, AppError, AppResult, Workspace,
+};
 use crate::indexer::{file_hash, find_git_root};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -17,6 +20,8 @@ pub struct SnapshotMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotFile {
     pub original_path: String,
+    /// Display name / legacy per-snapshot storage name. New snapshots store
+    /// content in the shared blob pool keyed by `hash` instead.
     pub stored_name: String,
     pub hash: String,
     pub size: u64,
@@ -24,6 +29,12 @@ pub struct SnapshotFile {
 
 fn snapshots_index() -> AppResult<PathBuf> {
     Ok(data_dir()?.join("snapshots_index.json"))
+}
+
+/// Content-addressed pool: `snapshots/blobs/<sha256>`. Identical file
+/// contents are stored once no matter how many snapshots reference them.
+fn blobs_dir() -> AppResult<PathBuf> {
+    Ok(data_dir()?.join("snapshots").join("blobs"))
 }
 
 /// Serializes all read-modify-write cycles on the snapshot index so parallel
@@ -55,10 +66,7 @@ fn load_index() -> AppResult<Vec<SnapshotMeta>> {
 
 fn save_index(items: &[SnapshotMeta]) -> AppResult<()> {
     let path = snapshots_index()?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(items)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    atomic_write(&path, &serde_json::to_string_pretty(items)?)
 }
 
 pub fn list_snapshots() -> AppResult<Vec<SnapshotMeta>> {
@@ -73,8 +81,8 @@ pub fn create_snapshot(paths: &[String], label: &str) -> AppResult<SnapshotMeta>
     }
 
     let id = Uuid::new_v4().to_string();
-    let snap_dir = data_dir()?.join("snapshots").join(&id);
-    fs::create_dir_all(&snap_dir)?;
+    let blobs = blobs_dir()?;
+    fs::create_dir_all(&blobs)?;
 
     let mut files = Vec::new();
     for (i, p) in paths.iter().enumerate() {
@@ -87,20 +95,35 @@ pub fn create_snapshot(paths: &[String], label: &str) -> AppResult<SnapshotMeta>
             continue;
         }
         let hash = file_hash(&path)?;
-        let stored_name = format!("{:04}_{}", i, path.file_name().unwrap().to_string_lossy());
-        let dest = snap_dir.join(&stored_name);
-        fs::copy(&path, &dest)?;
+        // Content-addressed copy: identical content is stored once and
+        // shared by every snapshot that references it. The copy goes through
+        // a uniquely named temp file — a partially written blob must never
+        // exist under its final name, because `blob.exists()` below is what
+        // makes later snapshots trust its content.
+        let blob = blobs.join(&hash);
+        if !blob.exists() {
+            let tmp = blobs.join(format!(".{hash}.{}.tmp", Uuid::new_v4()));
+            if let Err(e) = fs::copy(&path, &tmp).and_then(|_| fs::rename(&tmp, &blob)) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        }
         let size = fs::metadata(&path)?.len();
         files.push(SnapshotFile {
             original_path: path.to_string_lossy().to_string(),
-            stored_name,
+            stored_name: format!(
+                "{:04}_{}",
+                i,
+                path.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".into())
+            ),
             hash,
             size,
         });
     }
 
     if files.is_empty() {
-        let _ = fs::remove_dir_all(&snap_dir);
         return Err(AppError::Message(
             "No snapshottable files (all skipped or missing; Git paths are excluded by default)"
                 .into(),
@@ -137,21 +160,33 @@ pub fn restore_snapshot(id: &str, workspaces: &[Workspace]) -> AppResult<usize> 
         .find(|s| s.id == id)
         .ok_or_else(|| AppError::Message("Snapshot not found".into()))?;
 
-    let snap_dir = data_dir()?.join("snapshots").join(id);
+    let blobs = blobs_dir()?;
+    let legacy_dir = data_dir()?.join("snapshots").join(id);
+    // New snapshots store content in the blob pool; ones taken before the
+    // pool existed keep their per-snapshot copies. Prefer the blob.
+    let resolve_src = |f: &SnapshotFile| -> Option<PathBuf> {
+        let blob = blobs.join(&f.hash);
+        if blob.is_file() {
+            return Some(blob);
+        }
+        let legacy = legacy_dir.join(&f.stored_name);
+        legacy.is_file().then_some(legacy)
+    };
 
+    let mut resolved: Vec<(&SnapshotFile, PathBuf)> = Vec::with_capacity(meta.files.len());
     for f in &meta.files {
         ensure_inside_workspace(PathBuf::from(&f.original_path).as_path(), workspaces)?;
-        if !snap_dir.join(&f.stored_name).exists() {
+        let Some(src) = resolve_src(f) else {
             return Err(AppError::Message(format!(
                 "Stored copy missing (snapshot damaged): {}",
                 f.stored_name
             )));
-        }
+        };
+        resolved.push((f, src));
     }
 
     let mut restored = 0usize;
-    for f in &meta.files {
-        let src = snap_dir.join(&f.stored_name);
+    for (f, src) in resolved {
         let dest = PathBuf::from(&f.original_path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -200,9 +235,31 @@ pub fn delete_snapshot(id: &str) -> AppResult<()> {
         return Err(AppError::Message("Snapshot not found".into()));
     }
     save_index(&index)?;
-    let snap_dir = data_dir()?.join("snapshots").join(id);
-    if snap_dir.is_dir() {
-        fs::remove_dir_all(&snap_dir)?;
+    // Legacy layout: per-snapshot copies live under snapshots/<id>/.
+    let legacy_dir = data_dir()?.join("snapshots").join(id);
+    if legacy_dir.is_dir() {
+        fs::remove_dir_all(&legacy_dir)?;
+    }
+    // Reclaim blobs no remaining snapshot references. Best effort: a failure
+    // to unlink one blob must not fail the user-visible delete.
+    let referenced: HashSet<&str> = index
+        .iter()
+        .flat_map(|s| s.files.iter().map(|f| f.hash.as_str()))
+        .collect();
+    let blobs = blobs_dir()?;
+    if blobs.is_dir() {
+        for entry in fs::read_dir(&blobs)? {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !referenced.contains(name.as_str()) {
+                if let Err(e) = fs::remove_file(entry.path()) {
+                    eprintln!(
+                        "[filejanitor] failed to reclaim blob {}: {e}",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -261,7 +318,10 @@ mod tests {
         fs::write(&f1, b"hello").ok();
         fs::write(&f2, b"world").ok();
 
-        let paths = vec![f1.to_string_lossy().to_string(), f2.to_string_lossy().to_string()];
+        let paths = vec![
+            f1.to_string_lossy().to_string(),
+            f2.to_string_lossy().to_string(),
+        ];
         let meta = create_snapshot(&paths, "test-snap").expect("create snapshot");
 
         assert_eq!(meta.label, "test-snap");
@@ -299,7 +359,10 @@ mod tests {
 
         // Verify content
         let restored = fs::read_to_string(&f1).expect("read restored");
-        assert_eq!(restored, "original content", "content should match original");
+        assert_eq!(
+            restored, "original content",
+            "content should match original"
+        );
     }
 
     #[test]
@@ -310,8 +373,7 @@ mod tests {
         let f1 = dir.path().join("secret.txt");
         fs::write(&f1, b"data").ok();
 
-        let meta =
-            create_snapshot(&[f1.to_string_lossy().to_string()], "ws-test").expect("create");
+        let meta = create_snapshot(&[f1.to_string_lossy().to_string()], "ws-test").expect("create");
 
         // Restoring with a workspace that does NOT contain the file must fail
         // and must NOT modify the file.
@@ -400,5 +462,82 @@ mod tests {
         let meta =
             create_snapshot(&[f1.to_string_lossy().to_string()], "after-corrupt").expect("create");
         assert_eq!(meta.files.len(), 1);
+    }
+
+    #[test]
+    fn test_identical_content_stored_once() {
+        let _g = setup();
+        // Blob counts are relative: the shared test data dir may already hold
+        // blobs from other snapshot tests.
+        let before = count_blobs();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        fs::write(&f1, b"same bytes").ok();
+        fs::write(&f2, b"same bytes").ok();
+
+        let meta = create_snapshot(
+            &[
+                f1.to_string_lossy().to_string(),
+                f2.to_string_lossy().to_string(),
+            ],
+            "dedup",
+        )
+        .expect("create");
+
+        assert_eq!(
+            count_blobs(),
+            before + 1,
+            "identical content must share one blob"
+        );
+
+        // Both files restore from the shared blob.
+        fs::write(&f1, b"changed").ok();
+        fs::write(&f2, b"changed").ok();
+        let n = restore_snapshot(&meta.id, &workspace_for(dir.path())).expect("restore");
+        assert_eq!(n, 2);
+        assert_eq!(fs::read_to_string(&f1).unwrap(), "same bytes");
+        assert_eq!(fs::read_to_string(&f2).unwrap(), "same bytes");
+    }
+
+    #[test]
+    fn test_delete_keeps_blob_while_referenced_elsewhere() {
+        let _g = setup();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("a.txt");
+        fs::write(&f1, b"stable").ok();
+        // Track THIS content's blob by hash. Global blob counts are not
+        // assertable across a delete: delete_snapshot's GC legitimately
+        // reclaims orphans that other tests (e.g. the corrupt-index reset)
+        // left behind in the shared data dir.
+        let hash = file_hash(&f1).expect("hash");
+        let blob = blobs_dir().unwrap().join(&hash);
+
+        let s1 = create_snapshot(&[f1.to_string_lossy().to_string()], "one").expect("s1");
+        let s2 = create_snapshot(&[f1.to_string_lossy().to_string()], "two").expect("s2");
+        assert!(
+            blob.exists(),
+            "re-snapshotting an unchanged file shares the blob"
+        );
+
+        delete_snapshot(&s1.id).expect("delete s1");
+        assert!(blob.exists(), "blob still referenced by s2 must survive");
+
+        // s2 still restores after s1 was deleted.
+        fs::write(&f1, b"changed").ok();
+        restore_snapshot(&s2.id, &workspace_for(dir.path())).expect("restore s2");
+        assert_eq!(fs::read_to_string(&f1).unwrap(), "stable");
+
+        delete_snapshot(&s2.id).expect("delete s2");
+        assert!(!blob.exists(), "unreferenced blob must be reclaimed");
+    }
+
+    fn count_blobs() -> usize {
+        match fs::read_dir(blobs_dir().unwrap()) {
+            Ok(rd) => rd.count(),
+            // The pool starts empty — absence just means zero blobs.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("read blobs dir: {e}"),
+        }
     }
 }

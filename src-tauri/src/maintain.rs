@@ -1,4 +1,4 @@
-use crate::config::{AppError, AppResult, Workspace};
+use crate::config::{privacy_excluded, AppError, AppResult, Workspace};
 use crate::indexer::skip_dir;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -11,10 +11,12 @@ use walkdir::WalkDir;
 /// Relative paths of every empty directory under the workspace (recursive),
 /// excluding known noise dirs. Returns empty dirs closest to the root first
 /// so deleting the listed set cannot orphan anything.
-pub fn find_empty_dirs(workspace: &Workspace) -> AppResult<Vec<String>> {
+pub fn find_empty_dirs(workspace: &Workspace, excludes: &[String]) -> AppResult<Vec<String>> {
     let root = PathBuf::from(&workspace.path);
     if !root.is_dir() {
-        return Err(AppError::Message("Workspace path is not a directory".into()));
+        return Err(AppError::Message(
+            "Workspace path is not a directory".into(),
+        ));
     }
 
     let mut dirs: Vec<(usize, String)> = Vec::new();
@@ -22,6 +24,10 @@ pub fn find_empty_dirs(workspace: &Workspace) -> AppResult<Vec<String>> {
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // Excluded directories are invisible — never cleaned up.
+            if e.depth() > 0 && privacy_excluded(excludes, e.path()) {
+                return false;
+            }
             if e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy();
                 // Only skip at the top level of the scan (mirror the rest of
@@ -62,49 +68,85 @@ pub fn find_empty_dirs(workspace: &Workspace) -> AppResult<Vec<String>> {
 /// Move empty dirs into `.filejanitor/trash/<timestamp>/` inside the
 /// workspace (fully undoable through the normal undo log) and return the
 /// moves. The trash staging dir is inside `.filejanitor`, which the scanner
-/// already skips.
-pub fn delete_empty_dirs(workspace: &Workspace, dirs: &[String]) -> AppResult<Vec<crate::config::MoveRecord>> {
+/// already skips. Directories that are no longer empty by the time we run
+/// (files dropped in after the scan) are skipped, not swept up. Any failure
+/// mid-way rolls back the dirs already moved: the caller only records an
+/// undo entry on success, so a partial state would be orphaned.
+pub fn delete_empty_dirs(
+    workspace: &Workspace,
+    dirs: &[String],
+) -> AppResult<Vec<crate::config::MoveRecord>> {
     let root = PathBuf::from(&workspace.path);
     if !root.is_dir() {
-        return Err(AppError::Message("Workspace path is not a directory".into()));
+        return Err(AppError::Message(
+            "Workspace path is not a directory".into(),
+        ));
     }
     if dirs.is_empty() {
         return Err(AppError::Message("No directories selected".into()));
     }
+    // Resolve the root so containment checks below cannot be fooled by `..`
+    // segments or symlinks inside a caller-supplied relative path.
+    let root = root.canonicalize().unwrap_or(root);
 
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let trash_dir = root.join(".filejanitor").join("trash").join(stamp.to_string());
+    let trash_dir = root
+        .join(".filejanitor")
+        .join("trash")
+        .join(stamp.to_string());
     fs::create_dir_all(&trash_dir)?;
 
     let mut moves = Vec::new();
-    for rel in dirs {
-        let src = root.join(rel);
-        if !src.is_dir() {
-            continue;
+    let result = (|| -> AppResult<()> {
+        for rel in dirs {
+            let src = root.join(rel);
+            if !src.is_dir() {
+                continue;
+            }
+            // Canonicalize before the boundary check: `Path::starts_with` is
+            // purely lexical, so `ws/../sibling` would pass it.
+            let canonical = src.canonicalize().unwrap_or_else(|_| src.clone());
+            if canonical != root && !canonical.starts_with(&root) {
+                return Err(AppError::Message(format!("Path outside workspace: {rel}")));
+            }
+            // Sanity: refuse to touch the workspace root or the trash itself.
+            if canonical == root || canonical.starts_with(&trash_dir) {
+                continue;
+            }
+            // The scan result may be stale: re-check emptiness right before the
+            // move so a directory that received files meanwhile is left alone.
+            let still_empty = fs::read_dir(&src)
+                .map(|mut rd| rd.next().is_none())
+                .unwrap_or(false);
+            if !still_empty {
+                continue;
+            }
+            let name = src
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "dir".into());
+            let mut dest = trash_dir.join(&name);
+            let mut n = 0u32;
+            while dest.exists() {
+                n += 1;
+                dest = trash_dir.join(format!("{name}-{n}"));
+            }
+            crate::config::move_file(&src, &dest)?;
+            moves.push(crate::config::MoveRecord {
+                from: src.to_string_lossy().to_string(),
+                to: dest.to_string_lossy().to_string(),
+            });
         }
-        // Only ever move dirs inside the workspace.
-        if !src.starts_with(&root) {
-            return Err(AppError::Message(format!("Path outside workspace: {rel}")));
+        Ok(())
+    })();
+
+    if let Err(e) = result {
+        if let Err(rollback) = crate::rules::undo_moves(&moves) {
+            return Err(AppError::Message(format!(
+                "{e}; rolling back already-moved dirs failed too: {rollback}"
+            )));
         }
-        // Sanity: refuse to touch the workspace root or the trash itself.
-        if src == root || src.starts_with(&trash_dir) {
-            continue;
-        }
-        let name = src
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "dir".into());
-        let mut dest = trash_dir.join(&name);
-        let mut n = 0u32;
-        while dest.exists() {
-            n += 1;
-            dest = trash_dir.join(format!("{name}-{n}"));
-        }
-        crate::config::move_file(&src, &dest)?;
-        moves.push(crate::config::MoveRecord {
-            from: src.to_string_lossy().to_string(),
-            to: dest.to_string_lossy().to_string(),
-        });
+        return Err(e);
     }
     Ok(moves)
 }
@@ -123,11 +165,17 @@ pub struct StaleFileEntry {
 }
 
 /// Files whose last modification is older than `days` days, sorted by age
-/// (oldest first). Skips known noise dirs.
-pub fn find_stale_files(workspace: &Workspace, days: u64) -> AppResult<Vec<StaleFileEntry>> {
+/// (oldest first). Skips known noise dirs and privacy exclusions.
+pub fn find_stale_files(
+    workspace: &Workspace,
+    days: u64,
+    excludes: &[String],
+) -> AppResult<Vec<StaleFileEntry>> {
     let root = PathBuf::from(&workspace.path);
     if !root.is_dir() {
-        return Err(AppError::Message("Workspace path is not a directory".into()));
+        return Err(AppError::Message(
+            "Workspace path is not a directory".into(),
+        ));
     }
     if days == 0 {
         return Err(AppError::Message("days must be > 0".into()));
@@ -141,6 +189,10 @@ pub fn find_stale_files(workspace: &Workspace, days: u64) -> AppResult<Vec<Stale
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // Excluded files are never offered for cleanup.
+            if e.depth() > 0 && privacy_excluded(excludes, e.path()) {
+                return false;
+            }
             if e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy();
                 if e.depth() == 0 {
@@ -214,11 +266,13 @@ pub struct WorkspaceStats {
 }
 
 /// One-walk aggregation: counts, size, per-category breakdown, and the
-/// largest top-level buckets.
-pub fn workspace_stats(workspace: &Workspace) -> AppResult<WorkspaceStats> {
+/// largest top-level buckets. Privacy exclusions are not counted.
+pub fn workspace_stats(workspace: &Workspace, excludes: &[String]) -> AppResult<WorkspaceStats> {
     let root = PathBuf::from(&workspace.path);
     if !root.is_dir() {
-        return Err(AppError::Message("Workspace path is not a directory".into()));
+        return Err(AppError::Message(
+            "Workspace path is not a directory".into(),
+        ));
     }
 
     let git_roots = crate::indexer::collect_git_roots(&root);
@@ -233,6 +287,9 @@ pub fn workspace_stats(workspace: &Workspace) -> AppResult<WorkspaceStats> {
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            if e.depth() > 0 && privacy_excluded(excludes, e.path()) {
+                return false;
+            }
             if e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy();
                 if e.depth() == 0 {
@@ -353,6 +410,7 @@ pub fn preview_batch_rename(
 ) -> AppResult<crate::rules::OrganizePlan> {
     let root = PathBuf::from(&workspace.path);
     let root = root.canonicalize().unwrap_or(root);
+    let git_roots = crate::indexer::collect_git_roots(&root);
     if paths.is_empty() {
         return Err(AppError::Message("No files selected".into()));
     }
@@ -369,9 +427,7 @@ pub fn preview_batch_rename(
         let path = PathBuf::from(p);
         let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
         if !canonical.starts_with(&root) {
-            return Err(AppError::Message(format!(
-                "Path outside workspace: {p}"
-            )));
+            return Err(AppError::Message(format!("Path outside workspace: {p}")));
         }
         if !canonical.is_file() {
             return Err(AppError::Message(format!("Not a file: {p}")));
@@ -444,6 +500,7 @@ pub fn preview_batch_rename(
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default()
             ),
+            in_git: git_roots.iter().any(|r| path.starts_with(r)),
         });
     }
 
@@ -451,6 +508,84 @@ pub fn preview_batch_rename(
         return Err(AppError::Message(
             "No files would change name (spec matches nothing)".into(),
         ));
+    }
+    Ok(crate::rules::OrganizePlan { items, note: None })
+}
+
+// ── Manual move ─────────────────────────────────────────────────
+
+/// Build an OrganizePlan moving the given files into `target_dir`, so the
+/// manual move flows through the same preview → confirm → apply → undo
+/// pipeline (collision checks, rollback, history) as rule-based organizing.
+/// Name clashes with on-disk files or within the plan get `-1/-2` suffixes,
+/// never an overwrite.
+pub fn preview_move_files(
+    workspace: &Workspace,
+    paths: &[String],
+    target_dir: &str,
+) -> AppResult<crate::rules::OrganizePlan> {
+    let root = PathBuf::from(&workspace.path);
+    let root = root.canonicalize().unwrap_or(root);
+    let git_roots = crate::indexer::collect_git_roots(&root);
+    if paths.is_empty() {
+        return Err(AppError::Message("No files selected".into()));
+    }
+
+    // The target directory must stay inside the workspace. It may not exist
+    // yet — apply_organize creates missing parents.
+    let dest_dir = PathBuf::from(target_dir);
+    let dest_dir = dest_dir.canonicalize().unwrap_or(dest_dir);
+    crate::config::ensure_inside_root(&dest_dir, &root)
+        .map_err(|_| AppError::Message("目标文件夹必须位于当前工作区内".into()))?;
+
+    let mut items = Vec::new();
+    let mut reserved: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for p in paths {
+        let path = PathBuf::from(p);
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !canonical.starts_with(&root) {
+            return Err(AppError::Message(format!("Path outside workspace: {p}")));
+        }
+        if !canonical.is_file() {
+            return Err(AppError::Message(format!("Not a file: {p}")));
+        }
+        let name = canonical
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let dest = dest_dir.join(&name);
+        if dest == canonical {
+            continue; // already in the target folder
+        }
+        let dest = if dest.exists() || reserved.contains(&dest) {
+            let stem = canonical
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let ext = canonical
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            crate::rules::unique_dest(&dest_dir, &stem, &ext, &reserved)
+        } else {
+            dest
+        };
+        reserved.insert(dest.clone());
+        let rel = dest_dir
+            .strip_prefix(&root)
+            .unwrap_or(&dest_dir)
+            .to_string_lossy()
+            .to_string();
+        items.push(crate::rules::OrganizePlanItem {
+            from: canonical.to_string_lossy().to_string(),
+            to: dest.to_string_lossy().to_string(),
+            reason: format!("手动移动 → {rel}"),
+            in_git: git_roots.iter().any(|r| canonical.starts_with(r)),
+        });
+    }
+
+    if items.is_empty() {
+        return Err(AppError::Message("所选文件已经在目标文件夹中".into()));
     }
     Ok(crate::rules::OrganizePlan { items, note: None })
 }
@@ -537,7 +672,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("empty1")).unwrap();
         fs::create_dir_all(dir.path().join("empty2/deep")).unwrap();
 
-        let empties = find_empty_dirs(&ws).unwrap();
+        let empties = find_empty_dirs(&ws, &[]).unwrap();
         assert!(empties.contains(&"empty1".to_string()));
         assert!(empties.contains(&"empty2/deep".to_string()));
         assert!(!empties.contains(&"a".to_string()), "a has files");
@@ -555,7 +690,10 @@ mod tests {
         let moves = delete_empty_dirs(&ws, &["old/empty".to_string()]).unwrap();
         assert_eq!(moves.len(), 1);
         assert!(!dir.path().join("old/empty").exists(), "dir should be gone");
-        assert!(Path::new(&moves[0].to).starts_with(dir.path().join(".filejanitor/trash")));
+        // The staging path uses the canonicalized workspace root (symlinked
+        // temp dirs resolve to /private/... on macOS), so compare likewise.
+        let canonical_root = dir.path().canonicalize().unwrap();
+        assert!(Path::new(&moves[0].to).starts_with(canonical_root.join(".filejanitor/trash")));
 
         crate::rules::undo_moves(&moves).unwrap();
         assert!(dir.path().join("old/empty").exists(), "undo restores dir");
@@ -572,6 +710,47 @@ mod tests {
     }
 
     #[test]
+    fn test_delete_empty_dirs_refuses_dotdot_escape() {
+        // `Path::starts_with` is lexical: `ws/../victim` passes it. The
+        // cleanup must canonicalize before the boundary check.
+        let dir = tempfile::tempdir().unwrap();
+        let victim_parent = tempfile::tempdir().unwrap();
+        let victim = victim_parent.path().join("victim-dir");
+        fs::create_dir_all(&victim).unwrap();
+        let ws = ws_for(dir.path());
+
+        // Both tempdirs sit under the same temp root, so this relative path
+        // resolves to a directory OUTSIDE the workspace.
+        let escape = format!(
+            "../{}/victim-dir",
+            victim_parent.path().file_name().unwrap().to_string_lossy()
+        );
+        let result = delete_empty_dirs(&ws, &[escape]);
+        assert!(result.is_err(), "lexical escape must be refused");
+        assert!(
+            victim.exists(),
+            "directory outside the workspace must survive"
+        );
+    }
+
+    #[test]
+    fn test_delete_empty_dirs_skips_dir_that_gained_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        // The scan saw it empty, but a file lands inside before the user
+        // confirms — the cleanup must not sweep the directory away.
+        fs::create_dir_all(dir.path().join("stale-empty")).unwrap();
+        fs::write(dir.path().join("stale-empty/late.txt"), b"precious").unwrap();
+
+        let moves = delete_empty_dirs(&ws, &["stale-empty".to_string()]).unwrap();
+        assert!(moves.is_empty(), "non-empty dir must not be swept up");
+        assert!(
+            dir.path().join("stale-empty/late.txt").exists(),
+            "late arrival must survive untouched"
+        );
+    }
+
+    #[test]
     fn test_find_stale_files() {
         let dir = tempfile::tempdir().unwrap();
         let ws = ws_for(dir.path());
@@ -579,16 +758,15 @@ mod tests {
         touch(dir.path(), "fresh.txt");
 
         // Make old.txt 400 days old
-        let mtime = std::time::SystemTime::now()
-            - std::time::Duration::from_secs(400 * 86_400);
+        let mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 86_400);
         let _ = filetime_set(&old, mtime);
 
-        let stale = find_stale_files(&ws, 180).unwrap();
+        let stale = find_stale_files(&ws, 180, &[]).unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].name, "old.txt");
         assert!(stale[0].days_old >= 399);
 
-        let none = find_stale_files(&ws, 1000).unwrap();
+        let none = find_stale_files(&ws, 1000, &[]).unwrap();
         assert!(none.is_empty());
     }
 
@@ -613,7 +791,7 @@ mod tests {
         touch(dir.path(), "sub/deep/c.zzz");
         fs::create_dir_all(dir.path().join("emptydir")).unwrap();
 
-        let stats = workspace_stats(&ws).unwrap();
+        let stats = workspace_stats(&ws, &[]).unwrap();
         assert_eq!(stats.total_files, 4);
         assert!(stats.total_dirs >= 3);
         assert_eq!(stats.total_size, 4);
@@ -625,6 +803,102 @@ mod tests {
         let sub = stats.top_dirs.iter().find(|d| d.name == "sub");
         assert!(sub.is_some());
         assert_eq!(sub.unwrap().files, 2);
+    }
+
+    // ── Manual move ─────────────────────────────────────────────
+
+    #[test]
+    fn test_preview_move_files_basic_and_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        let a = touch(dir.path(), "a.txt");
+        let b = touch(dir.path(), "sub/a.txt"); // same name, collides at target
+        let dest_dir = dir.path().join("dest");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let plan = preview_move_files(
+            &ws,
+            &[
+                a.to_string_lossy().to_string(),
+                b.to_string_lossy().to_string(),
+            ],
+            &dest_dir.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(plan.items.len(), 2);
+        let dests: Vec<&str> = plan.items.iter().map(|i| i.to.as_str()).collect();
+        assert!(dests.iter().any(|d| d.ends_with("dest/a.txt")));
+        assert!(
+            dests.iter().any(|d| d.ends_with("dest/a-1.txt")),
+            "name clash must get a suffix: {dests:?}"
+        );
+
+        // End-to-end: the plan applies and is undoable through the shared pipeline
+        let moves = crate::rules::apply_organize(&plan).unwrap();
+        assert_eq!(moves.len(), 2);
+        assert!(dest_dir.join("a.txt").exists());
+        assert!(dest_dir.join("a-1.txt").exists());
+        crate::rules::undo_moves(&moves).unwrap();
+        assert!(a.exists() && b.exists());
+    }
+
+    #[test]
+    fn test_preview_move_files_rejects_outside_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        let victim = touch(outside.path(), "x.txt");
+        let dest_dir = dir.path().join("dest");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        // Source outside the workspace
+        assert!(preview_move_files(
+            &ws,
+            &[victim.to_string_lossy().to_string()],
+            &dest_dir.to_string_lossy(),
+        )
+        .is_err());
+        // Target outside the workspace
+        let inside = touch(dir.path(), "y.txt");
+        assert!(preview_move_files(
+            &ws,
+            &[inside.to_string_lossy().to_string()],
+            &outside.path().to_string_lossy(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_preview_move_files_skips_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        let f = touch(dir.path(), "dest/a.txt");
+
+        let result = preview_move_files(
+            &ws,
+            &[f.to_string_lossy().to_string()],
+            &dir.path().join("dest").to_string_lossy(),
+        );
+        assert!(result.is_err(), "nothing to move must error out");
+    }
+
+    #[test]
+    fn test_preview_move_flags_git_worktree_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        fs::create_dir_all(dir.path().join("repo/.git")).unwrap();
+        let f = touch(dir.path(), "repo/notes.md");
+        let dest_dir = dir.path().join("dest");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let plan = preview_move_files(
+            &ws,
+            &[f.to_string_lossy().to_string()],
+            &dest_dir.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert!(plan.items[0].in_git, "file inside a repo must be flagged");
     }
 
     // ── Batch rename ────────────────────────────────────────────
@@ -652,8 +926,12 @@ mod tests {
             numbering: false,
             start: 0,
         };
-        let plan = preview_batch_rename(&ws, &rename_paths(dir.path(), &["homework_v1.pdf", "homework_v2.pdf"]), &spec)
-            .unwrap();
+        let plan = preview_batch_rename(
+            &ws,
+            &rename_paths(dir.path(), &["homework_v1.pdf", "homework_v2.pdf"]),
+            &spec,
+        )
+        .unwrap();
         assert_eq!(plan.items.len(), 2);
         for item in &plan.items {
             let name = std::path::Path::new(&item.to)
@@ -687,8 +965,12 @@ mod tests {
             numbering: true,
             start: 1,
         };
-        let plan = preview_batch_rename(&ws, &rename_paths(dir.path(), &["a.txt", "b.txt", "c.txt"]), &spec)
-            .unwrap();
+        let plan = preview_batch_rename(
+            &ws,
+            &rename_paths(dir.path(), &["a.txt", "b.txt", "c.txt"]),
+            &spec,
+        )
+        .unwrap();
         let names: Vec<String> = plan
             .items
             .iter()
@@ -701,7 +983,10 @@ mod tests {
             })
             .collect();
         // Sorted by current name: a → 001, b → 002, c → 003
-        assert_eq!(names, vec!["img_a-001.txt", "img_b-002.txt", "img_c-003.txt"]);
+        assert_eq!(
+            names,
+            vec!["img_a-001.txt", "img_b-002.txt", "img_c-003.txt"]
+        );
     }
 
     #[test]
@@ -718,11 +1003,7 @@ mod tests {
             replace: "existing".into(),
             ..Default::default()
         };
-        let result = preview_batch_rename(
-            &ws,
-            &rename_paths(dir.path(), &["two.txt"]),
-            &spec,
-        );
+        let result = preview_batch_rename(&ws, &rename_paths(dir.path(), &["two.txt"]), &spec);
         assert!(result.is_err(), "collision with existing file must error");
         assert!(result.unwrap_err().to_string().contains("already exists"));
     }
@@ -741,12 +1022,12 @@ mod tests {
             replace: "b".into(),
             ..Default::default()
         };
-        let result = preview_batch_rename(
-            &ws,
-            &rename_paths(dir.path(), &["a.txt", "b.txt"]),
-            &spec,
+        let result =
+            preview_batch_rename(&ws, &rename_paths(dir.path(), &["a.txt", "b.txt"]), &spec);
+        assert!(
+            result.is_err(),
+            "rename onto an unmoved selected file must be refused"
         );
-        assert!(result.is_err(), "rename onto an unmoved selected file must be refused");
     }
 
     #[test]
@@ -803,6 +1084,50 @@ mod tests {
     }
 
     #[test]
+    fn test_privacy_excludes_skip_stats_stale_and_empty_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = ws_for(dir.path());
+        touch(dir.path(), "counted.txt");
+        touch(dir.path(), "private/hidden.txt");
+        touch(dir.path(), "bank.pem");
+        // An excluded directory that is EMPTY on disk must not be offered
+        // for cleanup either.
+        fs::create_dir_all(dir.path().join("private/empty")).unwrap();
+
+        let excludes = vec![
+            dir.path().join("private").to_string_lossy().to_string(),
+            "*.pem".to_string(),
+        ];
+
+        let stats = workspace_stats(&ws, &excludes).unwrap();
+        assert_eq!(stats.total_files, 1, "only counted.txt may be counted");
+
+        // make both visible files stale by mtime
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 86_400);
+        for name in ["counted.txt", "private/hidden.txt", "bank.pem"] {
+            let p = dir.path().join(name);
+            let ft = std::fs::FileTimes::new()
+                .set_accessed(old)
+                .set_modified(old);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_times(ft)
+                .unwrap();
+        }
+        let stale = find_stale_files(&ws, 180, &excludes).unwrap();
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].name.ends_with("counted.txt"));
+
+        let empties = find_empty_dirs(&ws, &excludes).unwrap();
+        assert!(
+            !empties.iter().any(|p| p.contains("private")),
+            "excluded subtree must never be cleaned: {empties:?}"
+        );
+    }
+
+    #[test]
     fn test_rename_empty_spec_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let ws = ws_for(dir.path());
@@ -827,11 +1152,10 @@ mod tests {
             prefix: "p_".into(),
             ..Default::default()
         };
-        let result = preview_batch_rename(
-            &ws,
-            &[victim.to_string_lossy().to_string()],
-            &spec,
+        let result = preview_batch_rename(&ws, &[victim.to_string_lossy().to_string()], &spec);
+        assert!(
+            result.is_err(),
+            "paths outside the workspace must be refused"
         );
-        assert!(result.is_err(), "paths outside the workspace must be refused");
     }
 }
